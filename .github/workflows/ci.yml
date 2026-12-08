@@ -1,0 +1,116 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go vet -tags fastloader_testhook ./...
+      - run: go test -race ./...
+      - run: go test -race -tags fastloader_testhook ./...
+      # One iteration each, so a change that breaks a benchmark fails CI.
+      - run: go test -run '^$' -bench . -benchtime 1x ./...
+      - uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.6.2
+      - uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.6.2
+          args: --build-tags fastloader_testhook
+
+  examples:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: examples
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: examples/go.mod
+          cache-dependency-path: examples/go.sum
+      - run: go vet ./...
+      - run: go test -race ./...
+
+  benchmarks:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: benchmarks
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: benchmarks/go.mod
+          cache-dependency-path: benchmarks/go.sum
+      - run: go vet ./...
+      # One iteration each, so an API change that breaks a benchmark fails CI.
+      - run: go test -run '^$' -bench . -benchtime 1x ./...
+
+  tla:
+    runs-on: ubuntu-latest
+    env:
+      TLA2TOOLS: ${{ github.workspace }}/spec/tla/tla2tools.jar
+      # The TLC build that checked the specs locally. Upstream publishes jars only for its rolling
+      # release, so CI builds this dated tag from source.
+      TLC_TAG: 2026.11.19.180144
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - id: tlc
+        uses: actions/cache@v4
+        with:
+          path: spec/tla/tla2tools.jar
+          key: tla2tools-${{ env.TLC_TAG }}
+      - if: steps.tlc.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: tlaplus/tlaplus
+          ref: ${{ env.TLC_TAG }}
+          path: tlaplus
+          # customBuild.xml stamps the jar with its git revision, which needs the history.
+          fetch-depth: 0
+      - name: Build TLC
+        if: steps.tlc.outputs.cache-hit != 'true'
+        # The revision stamp reads the git repository in the working directory.
+        working-directory: tlaplus
+        run: |
+          ant -f tlatools/org.lamport.tlatools/customBuild.xml info compile compile-test dist
+          cp tlatools/org.lamport.tlatools/dist/tla2tools.jar "$TLA2TOOLS"
+      - run: scripts/tlc_check.sh spec/tla/batch/Batch.tla
+      - run: scripts/tlc_check.sh spec/tla/loader/Loader.tla
+      - run: scripts/loader_traces.sh
+      - run: go test -tags fastloader_testhook -run TestReplayTraces .
+        env:
+          FASTLOADER_REQUIRE_TRACES: "1"
+
+  lean:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: spec/lean
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - run: lake build
