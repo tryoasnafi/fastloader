@@ -1,0 +1,5 @@
+name = "fastloader-spec"
+defaultTargets = ["Fastloader"]
+
+[[lean_lib]]
+name = "Fastloader"
