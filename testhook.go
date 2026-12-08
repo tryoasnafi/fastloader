@@ -1,0 +1,30 @@
+package fastloader
+
+// The test hooks let a test built with the fastloader_testhook tag stop a goroutine at a site and
+// replace the hash, the spare's spin limit and the batch timer (testhook_on.go). In a normal build
+// testhook_off.go makes hookAt empty and the other hooks return their defaults, and every call
+// inlines away. They live in this package because Go inlines a call inside generic code into a
+// user's instantiation only when the callee belongs to the generic code's own package.
+//
+// Every site except siteHoldingSpare, siteLeafEmpty and siteChunkCAS starts one step of
+// spec/tla/loader/Loader.tla and is named after that step's label, so a test can replay a TLC trace
+// through the Go code one step at a time.
+
+// hookSite is a point in the Load and Prime paths where a test can stop a goroutine.
+type hookSite uint8
+
+const (
+	siteFind         hookSite = iota // find, before each cell's loads: Find
+	siteClaim                        // claim, before each look at req.cur: Claim
+	siteRollover                     // claim, before req.spare.Swap: Rollover
+	siteHoldingSpare                 // claim, holding next, the spare or a fresh batch, before its CAS
+	siteLeafCAS                      // insert, before each cell's leaf CAS: LeafCAS
+	siteLeafEmpty                    // insert, after the leaf load saw the cell empty, before the CAS
+	siteChildCAS                     // insert, before the CAS of a fresh child node: ChildCAS
+	siteChunkCAS                     // slotLeaf, before the CAS of a fresh chunk of batch slots
+	siteDeadSlot                     // resolve, after the leaf CAS lost to the same key: DeadSlot
+	siteCommit                       // commit: Commit
+	siteWaitAll                      // wait, once per waited slot: WaitAll
+	sitePrimeDrop                    // prime, before returning without publishing: PrimeDrop
+	siteCount
+)

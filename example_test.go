@@ -1,0 +1,93 @@
+package fastloader_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+
+	"github.com/tryoasnafi/fastloader"
+)
+
+func fetchNames(_ context.Context, ids []int) ([]string, []error) {
+	fmt.Println("fetch", slices.Sorted(slices.Values(ids)))
+	names := make([]string, len(ids))
+	for i, id := range ids {
+		names[i] = fmt.Sprint("user ", id)
+	}
+	return names, nil
+}
+
+type post struct {
+	AuthorID int
+}
+
+func Example() {
+	users := fastloader.New(fastloader.Config[int, string]{Fetch: fetchNames})
+
+	posts := make([]post, 20)
+	for i := range posts {
+		posts[i] = post{AuthorID: i%5 + 1}
+	}
+
+	h := users.Begin(context.Background())
+	authors := make([]string, len(posts))
+	errs := make([]error, len(posts))
+	var resolvers sync.WaitGroup
+	for i, p := range posts {
+		resolvers.Go(func() {
+			authors[i], errs[i] = h.Load(context.Background(), p.AuthorID)
+		})
+	}
+	resolvers.Wait()
+	fmt.Println(authors[:6], errors.Join(errs...))
+	// Output:
+	// fetch [1 2 3 4 5]
+	// [user 1 user 2 user 3 user 4 user 5 user 1] <nil>
+}
+
+func ExampleHandle_LoadAll() {
+	users := fastloader.New(fastloader.Config[int, string]{Fetch: fetchNames})
+
+	h := users.Begin(context.Background())
+	names, errs := h.LoadAll(context.Background(), []int{1, 2, 1})
+	fmt.Println(names, errs)
+	name, err := h.Load(context.Background(), 2)
+	fmt.Println(name, err)
+	// Output:
+	// fetch [1 2]
+	// [user 1 user 2 user 1] []
+	// user 2 <nil>
+}
+
+func ExampleNewMapped() {
+	stored := map[int]string{1: "Ada", 2: "Grace"}
+	users := fastloader.NewMapped(fastloader.Config[int, string]{},
+		func(_ context.Context, ids []int) (map[int]string, map[int]error, error) {
+			found := make(map[int]string, len(ids))
+			for _, id := range ids {
+				if name, ok := stored[id]; ok {
+					found[id] = name
+				}
+			}
+			return found, nil, nil
+		})
+
+	h := users.Begin(context.Background())
+	names, errs := h.LoadAll(context.Background(), []int{1, 3})
+	fmt.Println(names[0], errors.Is(errs[1], fastloader.ErrNotFound))
+	// Output:
+	// Ada true
+}
+
+func ExampleHandle_Prime() {
+	users := fastloader.New(fastloader.Config[int, string]{Fetch: fetchNames})
+
+	h := users.Begin(context.Background())
+	h.Prime(1, "user 1")
+	name, err := h.Load(context.Background(), 1)
+	fmt.Println(name, err)
+	// Output:
+	// user 1 <nil>
+}
