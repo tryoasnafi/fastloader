@@ -1,0 +1,26 @@
+schema:
+  - graph/schema.graphqls
+
+exec:
+  filename: graph/generated.go
+  package: graph
+
+model:
+  filename: graph/models_gen.go
+  package: graph
+
+resolver:
+  layout: follow-schema
+  dir: graph
+  package: graph
+
+autobind:
+  - github.com/tryoasnafi/fastloader/examples/gqlgen/graph
+
+models:
+  Int:
+    model:
+      - github.com/99designs/gqlgen/graphql.Int
+
+resolvers_always_return_pointers: false
+omit_slice_element_pointers: true
