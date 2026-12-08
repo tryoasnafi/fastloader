@@ -1,0 +1,89 @@
+# How fastloader works
+
+The README says what fastloader promises. This file says how the code keeps each promise, and which check fails when a change breaks one.
+
+## One request
+
+`Loader` holds only what every request shares: Fetch, the config and a hash seed. Nothing writes it after `New`. `Begin` allocates a `requestState` with the request's context, the root of its trie, and pointers to the open batch called `cur` and a spare batch. Both stay nil until the first claim allocates the first batch and the spare behind it. A `Handle` is a pointer to that state and nothing else, so it fits in a context value without an allocation.
+
+Nothing a request writes is shared with another request, so two requests on one Loader contend on nothing.
+
+## The batch word
+
+A batch keeps its whole dispatch state in one `uint64`, packed by `internal/word`:
+
+```text
+bit 63       sealed: no more claims
+bits 62..32  written: slots whose key is committed
+bits 31..0   claimed: slots handed out
+```
+
+A Load claims a slot with one CAS that adds 1 to `claimed`, setting `sealed` in the same CAS when it takes the last of `Capacity` slots. It writes its key into that slot, then commits with one atomic add of `1 << 32`. When the `Wait` timer fires it seals the batch with one atomic OR. Exactly one of those operations produces a word that is sealed with `written == claimed`, and that operation starts `execute`. A completing commit starts it on a new goroutine, so the committer can wait under its own ctx, and the timer runs it in place. So no mutex guards a batch. The order of the atomic operations decides who dispatches, and nobody can dispatch twice or read a slot before its key is written.
+
+`Capacity` is capped at 65,536, far below the 2^31 - 1 the word could count. Compile-time checks keep the cap under the word's limit and within the slots a batch's chunks can hold.
+
+## Batch slots
+
+A slot is a leaf: the key, its hash, and where the slot's result will be. A batch holds its first 8 slots inline and allocates the rest as claimers reach them, in chunks that double: slots 8 to 15, 16 to 31, 32 to 63 and so on, the last cut to `Capacity`. The first claimer to need a chunk allocates it and CASes it into the batch. A claimer that loses the CAS drops its own chunk and writes into the winner's, the same set-once pattern as a trie child. So a batch of up to 8 keys allocates nothing for its slots, and past its 8 inline slots no batch holds more than twice the slots it claimed.
+
+Batches used to allocate room for `Capacity` keys up front, so claimers could write slots without a lock. At the default Capacity of 64, a request that loaded 5 keys paid for 128 slots, its batch and the spare behind it. Now that cost falls on batches that fill. A full 64-key batch allocates 3 chunks, 2 allocations each, and `execute` allocates the keys it copies for Fetch.
+
+## Rollover and the spare
+
+A claimer that finds the open batch sealed has to publish a new one. Allocating it on the spot would let every racer allocate, so each request keeps one spare batch. The claimer takes the spare with `Swap`, which makes it the spare's only owner, writes its own key into slot 0, and CASes it into `cur`. The winner arms the timer and allocates the next spare. A loser puts its batch back as the spare.
+
+A claimer that finds no spare, because another claimer holds it, retries up to 64 times before allocating its own. The request's first batch has no spare before it, so it is allocated at once.
+
+## The trie
+
+Each request dedups its keys in a hash trie that only grows. A seeded `maphash` of the key picks a path through it: bits 0 to 3 pick one of the root's 16 cells, bits 4 to 7 a cell of the node below, and so on. A cell holds two pointers, each set once by CAS and never changed after:
+
+- `leaf`, the first key to reach the cell. The leaf is the key's batch slot, so a lookup compares the key in it and reads nothing else of the batch.
+- `child`, a node of 16 more cells for the keys that reach the cell later.
+
+A Load:
+
+1. walks its key's path, and waits on the leaf's slot if it finds the key;
+2. otherwise claims a slot in the open batch and writes its key and hash into the slot's leaf;
+3. CASes that leaf into the first cell on the path that has none. A cell whose leaf holds another key sends the Load one level down, after it CASes in a child node if the cell has none;
+4. commits the slot.
+
+The leaf CAS is the one step that makes a key visible, so no Load ever finds a half-published key to wait on, and nothing spins. Two first Loads of one key can claim slots in two different batches. One wins the leaf CAS. The loser finds the winner's leaf in the same cell, marks its own slot dead in a per-batch bitmap, and waits on the winner's slot. A Load that loses a child CAS drops its node and descends into the winner's.
+
+The root's 16 cells sit inside `requestState`, so `Begin` allocates nothing else. A key that lands in an empty cell allocates nothing. One that lands on a cell whose leaf holds another key, and which has no child yet, allocates one 256-byte node. Past the hash's 64 bits every key picks cell 0, so keys whose whole hashes are equal chain one level apart and a walk still ends.
+
+Nothing leaves the trie. A Handle keeps every key it loaded until the request ends, and the garbage collector then frees the trie with the request state. There is no key limit. Memory grows with the keys a request loads instead.
+
+The trie replaced a fixed open-addressing table that `Begin` sized up front. That table made `Begin` allocate 18.6 KiB, and a request past its key limit fetched keys again. `Begin` now allocates 704 bytes on amd64 and arm64, and no request has a key limit. The price is on hits. A hit walks one cell per level and reads the leaf at each, where the table probed one slot, so a hit costs more in a request with many keys. `BenchmarkTrie` measures hits, whole requests and `trie-B/key`, the bytes of trie nodes per key.
+
+## Running a batch
+
+`execute` copies the keys of the batch's live slots into one slice for Fetch, 1 allocation. Live slots hold distinct keys, because each key has one leaf per request, so leaving the dead slots out sends each key once. A batch with dead slots allocates once more, to map each slot to its result.
+
+`execute` trusts nothing Fetch returns:
+
+- It hashes the keys in order before and after Fetch. A Fetch that sorted or overwrote them fails every key with `ErrFetchContract`, because its values would follow the changed order.
+- `internal/normalize` checks the lengths of `vals` and `errs`. Any combination that could give a key another key's value fails the whole batch with `ErrFetchContract`.
+- A panic becomes a `*PanicError` for every key of the batch.
+
+Waiters block on the batch's `done` channel, which `execute` closes after writing every result.
+
+## Memory layout
+
+Fields written on the hot path sit between cache-line pads, 128 bytes on amd64, arm64 and ppc64, so a claim on one batch does not slow a walk of the trie. `TestLayout` fails when a new field lands on a line it should not share.
+
+## Where each part is checked
+
+| Part | Check |
+|---|---|
+| Batch word protocol, rollover, spare | `spec/tla/batch/Batch.tla`, 13 configs |
+| Trie, batches, LoadAll, Prime | `spec/tla/loader/Loader.tla`, 13 configs, and `TestReplayTraces` runs 87 of its behaviours through the Go code |
+| A leaf CAS lost after its load saw the cell empty, inside one spec step | `TestForcedInterleavings` |
+| A chunk CAS lost to another claimer, past the 8 inline slots the spec stays within | `TestForcedInterleavings` |
+| Word bit arithmetic | `spec/lean/Fastloader/Word.lean` and `TestWord` |
+| Result normalization | `spec/lean/Fastloader/Normalize.lean` and `TestResults` |
+| Allocation counts | `TestAllocationBudget` |
+| Cache-line layout | `TestLayout` |
+| Hooks compile away | `TestHooks` |
+
+The model checks run at small sizes, up to 4 claimers on one batch and 3 callers on one request, as the READMEs beside each spec list. They cover the design. The trace replay is what ties the design to this Go code.
