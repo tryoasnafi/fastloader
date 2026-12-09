@@ -56,10 +56,29 @@ func fill(n int, err error) []error {
 	return errs
 }
 
-// Prime stores val for key unless the request already has the key.
+// Prime stores val for key unless the request already has a result for key. After Invalidate it
+// has none until a Load fetches key again.
 func (h Handle[K, V]) Prime(key K, val V) {
 	if h.req == nil {
 		return
 	}
 	h.req.prime(key, val, h.req.l.hash(key))
+}
+
+// Invalidate makes the next Load of key fetch it again. Call it after the request writes key's
+// row, so later Loads read the new row, or to retry a key whose Load failed. Invalidate then Prime
+// stores the Prime's value, unless a Load of key fetched it again in between.
+//
+// A Load that starts after Invalidate returns gets a value fetched after Invalidate began, or a
+// later Prime's value. Loads already waiting on key keep the result they wait for. When key's batch
+// is still collecting keys, Invalidate dispatches it early, and the next Load fetches key in a new
+// batch.
+//
+// It is the Clear of other dataloaders, except that the old result stays in memory, with the keys
+// fetched beside it, until the request ends.
+func (h Handle[K, V]) Invalidate(key K) {
+	if h.req == nil {
+		return
+	}
+	h.req.invalidate(key, h.req.l.hash(key))
 }

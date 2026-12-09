@@ -173,14 +173,21 @@ func (b *batch[K, V]) commit() {
 	}
 }
 
-// onTimer seals the batch when its Wait window ends. A batch the capacity path already sealed
-// returns at once; one with uncommitted claims is dispatched by its last committer.
-func (b *batch[K, V]) onTimer() {
+// seal closes the batch to claims and reports whether the caller must dispatch it, because it was
+// open and every claim had committed. Otherwise its last committer dispatches it, or an earlier
+// seal or the capacity path sealed it.
+func (b *batch[K, V]) seal() bool {
 	old := b.state.Or(word.SealedBit)
 	if old&word.SealedBit != 0 {
-		return
+		return false
 	}
-	if _, written, claimed := word.Unpack(old); written == claimed {
+	_, written, claimed := word.Unpack(old)
+	return written == claimed
+}
+
+// onTimer seals the batch when its Wait window ends.
+func (b *batch[K, V]) onTimer() {
+	if b.seal() {
 		b.execute()
 	}
 }
@@ -196,8 +203,9 @@ func (b *batch[K, V]) execute() {
 		b.err = err
 		return
 	}
-	// Live slots hold distinct keys, because each key has one leaf per request. Only a dead slot
-	// repeats a key, so leaving dead slots out sends each key once.
+	// Live slots hold distinct keys. A key's leaf changes only through Invalidate, which seals the
+	// key's open batch first, and a Load that an Invalidate overtakes marks its slot dead. Only a
+	// dead slot repeats a key, so leaving dead slots out sends each key once.
 	dead := b.dead.Load()
 	if dead != nil {
 		b.slotIdx = make([]int, n)

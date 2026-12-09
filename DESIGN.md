@@ -1,6 +1,6 @@
 # How fastloader works
 
-The README says what fastloader promises. This file says how the code keeps each promise, and which check fails when a change breaks one.
+The README states fastloader's guarantees. This file explains how the code upholds each one, and which check fails when a change breaks it.
 
 ## One request
 
@@ -18,7 +18,7 @@ bits 62..32  written: slots whose key is committed
 bits 31..0   claimed: slots handed out
 ```
 
-A Load claims a slot with one CAS that adds 1 to `claimed`, setting `sealed` in the same CAS when it takes the last of `Capacity` slots. It writes its key into that slot, then commits with one atomic add of `1 << 32`. When the `Wait` timer fires it seals the batch with one atomic OR. Exactly one of those operations produces a word that is sealed with `written == claimed`, and that operation starts `execute`. A completing commit starts it on a new goroutine, so the committer can wait under its own ctx, and the timer runs it in place. So no mutex guards a batch. The order of the atomic operations decides who dispatches, and nobody can dispatch twice or read a slot before its key is written.
+A Load claims a slot with one CAS that adds 1 to `claimed`, setting `sealed` in the same CAS when it takes the last of `Capacity` slots. It writes its key into that slot, then commits with one atomic add of `1 << 32`. When the `Wait` timer fires it seals the batch with one atomic OR, and so does an `Invalidate` that finds its key's batch still open. Exactly one of those operations produces a word that is sealed with `written == claimed`, and that operation starts `execute`. A completing commit or an Invalidate starts it on a new goroutine, so the caller goes on, and the timer runs it in place. So no mutex guards a batch. The order of the atomic operations decides who dispatches, and nobody can dispatch twice or read a slot before its key is written.
 
 `Capacity` is capped at 65,536, far below the 2^31 - 1 the word could count. Compile-time checks keep the cap under the word's limit and within the slots a batch's chunks can hold.
 
@@ -36,10 +36,10 @@ A claimer that finds no spare, because another claimer holds it, retries up to 6
 
 ## The trie
 
-Each request dedups its keys in a hash trie that only grows. A seeded `maphash` of the key picks a path through it: bits 0 to 3 pick one of the root's 16 cells, bits 4 to 7 a cell of the node below, and so on. A cell holds two pointers, each set once by CAS and never changed after:
+Each request dedups its keys in a hash trie that only grows. A seeded `maphash` of the key picks a path through it: bits 0 to 3 pick one of the root's 16 cells, bits 4 to 7 a cell of the node below, and so on. A cell holds two pointers:
 
-- `leaf`, the first key to reach the cell. The leaf is the key's batch slot, so a lookup compares the key in it and reads nothing else of the batch.
-- `child`, a node of 16 more cells for the keys that reach the cell later.
+- `leaf`, the first key to reach the cell. The leaf is the key's batch slot, so a lookup compares the key in it and reads nothing else of the batch. It is set by CAS, and after that only swapped for another leaf of the same key, as [Invalidate](#invalidate) describes, so a cell never changes key.
+- `child`, a node of 16 more cells for the keys that reach the cell later, set once by CAS and never changed after.
 
 A Load:
 
@@ -54,11 +54,22 @@ The root's 16 cells sit inside `requestState`, so `Begin` allocates nothing else
 
 Nothing leaves the trie. A Handle keeps every key it loaded until the request ends, and the garbage collector then frees the trie with the request state. There is no key limit. Memory grows with the keys a request loads instead.
 
+## Invalidate
+
+`Invalidate` cannot empty its key's cell. Keys that reached the cell later sit in the nodes below it, and a walk that stopped at the empty cell would miss them and fetch them again. So Invalidate CASes a marker in for the key's leaf. A marker is a leaf with the key and hash and no result. Walks for other keys pass it like any other leaf. A Load that finds the marker claims a slot and CASes its leaf in for the marker, and a Prime CASes in its own.
+
+A bare marker would let one Fetch call get a key twice, in two orders. Two rules close them:
+
+- A Load that finds the marker claims in the open batch, which may still hold the key's old slot. So Invalidate first seals that batch when it is `cur`, with the OR the timer uses, and dispatches it if every claim has committed. That batch's Fetch starts after Invalidate began, and the Load claims in a new batch. A batch that is no longer `cur` was sealed before its rollover.
+- A Load that found no leaf can claim a slot beside the slot of another Load of the same key, which publishes first and is then invalidated. The first Load's insert meets a marker its find never saw. So a Load replaces only the marker its find saw. On a newer one it marks its slot dead, commits, and starts over from a find that sees the marker. A Prime starts over the same way.
+
+Only Invalidate swaps out a leaf, so an Invalidate that loses its CAS lost to another Invalidate of the key, and returns. The marker is its one allocation, and an Invalidate of a key the request lacks or has invalidated already allocates nothing. The old leaf stays in its batch, and the batch stays in memory, until the request ends.
+
 The trie replaced a fixed open-addressing table that `Begin` sized up front. That table made `Begin` allocate 18.6 KiB, and a request past its key limit fetched keys again. `Begin` now allocates 704 bytes on amd64 and arm64, and no request has a key limit. The price is on hits. A hit walks one cell per level and reads the leaf at each, where the table probed one slot, so a hit costs more in a request with many keys. `BenchmarkTrie` measures hits, whole requests and `trie-B/key`, the bytes of trie nodes per key.
 
 ## Running a batch
 
-`execute` copies the keys of the batch's live slots into one slice for Fetch, 1 allocation. Live slots hold distinct keys, because each key has one leaf per request, so leaving the dead slots out sends each key once. A batch with dead slots allocates once more, to map each slot to its result.
+`execute` copies the keys of the batch's live slots into one slice for Fetch, 1 allocation. Live slots hold distinct keys. A cell holds one leaf of its key at a time, and the two rules under [Invalidate](#invalidate) keep a key's next leaf out of the batch of the one before it, so leaving the dead slots out sends each key once. A batch with dead slots allocates once more, to map each slot to its result.
 
 `execute` trusts nothing Fetch returns:
 
@@ -77,8 +88,8 @@ Fields written on the hot path sit between cache-line pads, 128 bytes on amd64, 
 | Part | Check |
 |---|---|
 | Batch word protocol, rollover, spare | `spec/tla/batch/Batch.tla`, 13 configs |
-| Trie, batches, LoadAll, Prime | `spec/tla/loader/Loader.tla`, 13 configs, and `TestReplayTraces` runs 87 of its behaviours through the Go code |
-| A leaf CAS lost after its load saw the cell empty, inside one spec step | `TestForcedInterleavings` |
+| Trie, batches, LoadAll, Prime, Invalidate | `spec/tla/loader/Loader.tla`, 29 configs, and `TestReplayTraces` runs 175 of its behaviours through the Go code |
+| A leaf CAS lost after its load saw the cell empty or the marker find saw, inside one spec step | `TestForcedInterleavings` |
 | A chunk CAS lost to another claimer, past the 8 inline slots the spec stays within | `TestForcedInterleavings` |
 | Word bit arithmetic | `spec/lean/Fastloader/Word.lean` and `TestWord` |
 | Result normalization | `spec/lean/Fastloader/Normalize.lean` and `TestResults` |
@@ -86,4 +97,4 @@ Fields written on the hot path sit between cache-line pads, 128 bytes on amd64, 
 | Cache-line layout | `TestLayout` |
 | Hooks compile away | `TestHooks` |
 
-The model checks run at small sizes, up to 4 claimers on one batch and 3 callers on one request, as the READMEs beside each spec list. They cover the design. The trace replay is what ties the design to this Go code.
+The model checks run at small sizes, up to 4 claimers on one batch and 4 callers on one request, as the READMEs beside each spec list. They cover the design. The trace replay is what ties the design to this Go code.

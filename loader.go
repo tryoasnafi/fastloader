@@ -2,8 +2,9 @@
 //
 // One [Loader] serves every request. Each request calls [Loader.Begin] with its context and loads
 // through the [Handle] it returns. Loads that arrive within [Config.Wait] of a batch's first Load
-// share one Fetch call, up to [Config.Capacity] keys, and Fetch sees each key once per request,
-// however many keys the request loads.
+// share one Fetch call, up to [Config.Capacity] keys. Fetch sees each key once per request,
+// however many keys the request loads, until [Handle.Invalidate] makes the next Load of a key
+// fetch it again.
 //
 // A GraphQL resolver that queries per object makes one query per element of a list. gqlgen
 // resolves each element on its own goroutine. When the author resolver of each post calls
@@ -11,14 +12,28 @@
 // example shows. A goroutine that loads keys one after another waits for each Fetch, so
 // load a list from one goroutine with [Handle.LoadAll].
 //
+// # New or NewMapped
+//
+// [New] takes a Fetch that returns one value per key, in key order. A key with no value keeps its
+// slot, with a zero value and its own error, and only that key fails. A Fetch that returns fewer
+// values than keys fails its whole batch with [ErrFetchContract], because the Loader cannot tell
+// which key is missing. [NewMapped] takes a Fetch that returns a map, and a key missing from it
+// gets [ErrNotFound] while the other keys load. It suits a SQL IN query, whose rows come back in
+// any order and skip keys with no row.
+//
 // # Limits
 //
-//   - Fetch results are positional. A full-length vals slice in the wrong order passes, so a
-//     query whose row order does not follow keys belongs in [NewMapped].
-//   - Every caller of a key shares one V. Treat pointer, map and slice values as read-only.
-//   - A Handle caches a key's error like its value, and it cannot forget a key. Read a row back
-//     after writing it through a new Handle from Begin.
-//   - A Handle keeps every key it loaded, and its value, until the request ends.
+//   - Every caller of a key in a request shares one V. Treat pointer, map and slice values as
+//     read-only, or copy one before changing it.
+//   - A Handle keeps a key's first result, value or error, for the rest of the request. Call
+//     [Handle.Invalidate] to fetch the key again after a write, or to retry a failure.
+//   - A Handle keeps every key it loaded, and its value, until the request ends, and Invalidate
+//     frees nothing. A job that walks a whole table should Begin a Handle per chunk of keys.
+//   - Nothing caps how many Fetch calls run at once, since [Config.Capacity] bounds the keys in one
+//     call. A database/sql pool queues the queries past its limit; for another backend, cap the
+//     calls inside Fetch with a semaphore that every request shares.
+//   - A key the request does not have waits up to [Config.Wait] for its Fetch, and Loads one
+//     goroutine makes in a row never share a batch. Load a list with [Handle.LoadAll].
 package fastloader
 
 import (
@@ -67,10 +82,12 @@ const (
 // constant negative and fails the build.
 const _ = uint64(word.MaxCapacity - capacityLimit)
 
-// Config configures a Loader.
+// Config configures a Loader. New fixes it for the Loader's life, and every request shares it, so
+// an entity that needs its own Wait or Capacity needs its own Loader.
 type Config[K comparable, V any] struct {
 	// Fetch resolves unique keys and returns results in key order.
-	// len(vals) must equal len(keys), unless every key has an error.
+	// len(vals) must equal len(keys), unless every key has an error, so a key with no value keeps
+	// its slot with a zero value and its own error.
 	// errs may be nil, one error for the whole batch, or one per key.
 	// A database query whose row order does not follow keys belongs in NewMapped.
 	// Fetch must not modify keys, because vals follow their order; a Fetch that does fails its
@@ -82,7 +99,8 @@ type Config[K comparable, V any] struct {
 	Wait time.Duration
 	// Capacity is the most keys per batch before it seals (default 64, max 65536), so it caps the
 	// keys one Fetch call sees. Past its 8 inline slots, a batch allocates slots in doubling
-	// chunks as keys claim them, so its memory follows the keys it holds, not Capacity.
+	// chunks as keys claim them, so its memory follows the keys it holds, not Capacity. It does
+	// not cap how many Fetch calls run at once.
 	Capacity int
 }
 

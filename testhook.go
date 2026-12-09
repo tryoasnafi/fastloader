@@ -6,11 +6,11 @@ package fastloader
 // inlines away. They live in this package because Go inlines a call inside generic code into a
 // user's instantiation only when the callee belongs to the generic code's own package.
 //
-// Every site except siteHoldingSpare, siteLeafEmpty and siteChunkCAS starts one step of
-// spec/tla/loader/Loader.tla and is named after that step's label, so a test can replay a TLC trace
-// through the Go code one step at a time.
+// Every site except siteHoldingSpare, siteLeafEmpty, siteMarkerSeen and siteChunkCAS starts one
+// step of spec/tla/loader/Loader.tla and is named after that step's label, so a test can replay a
+// TLC trace through the Go code one step at a time.
 
-// hookSite is a point in the Load and Prime paths where a test can stop a goroutine.
+// hookSite is a point in the Load, Prime and Invalidate paths where a test can stop a goroutine.
 type hookSite uint8
 
 const (
@@ -20,11 +20,14 @@ const (
 	siteHoldingSpare                 // claim, holding next, the spare or a fresh batch, before its CAS
 	siteLeafCAS                      // insert, before each cell's leaf CAS: LeafCAS
 	siteLeafEmpty                    // insert, after the leaf load saw the cell empty, before the CAS
+	siteMarkerSeen                   // insert, after the leaf load saw find's marker, before the CAS
 	siteChildCAS                     // insert, before the CAS of a fresh child node: ChildCAS
 	siteChunkCAS                     // slotLeaf, before the CAS of a fresh chunk of batch slots
 	siteDeadSlot                     // resolve, after the leaf CAS lost to the same key: DeadSlot
 	siteCommit                       // commit: Commit
 	siteWaitAll                      // wait, once per waited slot: WaitAll
 	sitePrimeDrop                    // prime, before returning without publishing: PrimeDrop
+	siteSeal                         // invalidate, before it seals the leaf's open batch: Seal
+	siteInvalidate                   // invalidate, before the CAS that swaps in the marker: Invalidate
 	siteCount
 )

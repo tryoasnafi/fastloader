@@ -265,6 +265,109 @@ func TestForcedInterleavings(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("a Load that an Invalidate overtakes between its find and its insert marks its slot dead and fetches the key in a new batch", func(t *testing.T) {
+		var rec recorder
+		l := New(Config[string, string]{Fetch: rec.fetch, Capacity: 2, Wait: time.Hour})
+		h := l.Begin(context.Background())
+		paused, resume := pauseOnce(t, siteLeafCAS)
+		results := make(chan string, 3)
+		go func() { results <- mustLoad(t, h, "k") }()
+		<-paused
+		overtaken := h.req.cur.Load()
+		go func() { results <- mustLoad(t, h, "k") }()
+		waitPublished(t, h, "k")
+		h.Invalidate("k")
+		close(resume)
+		if got := <-results; got != "val:k" {
+			t.Fatalf("the Load that published k got %q", got)
+		}
+		if calls := rec.snapshot(); len(calls) != 1 || !slices.Equal(calls[0].keys, []string{"k"}) {
+			t.Fatalf("fetch calls %+v, want the overtaken batch to send k once", calls)
+		}
+		if dead := overtaken.dead.Load(); dead == nil || !dead.has(0) {
+			t.Fatal("the overtaken Load's slot is not dead")
+		}
+		go func() { results <- mustLoad(t, h, "j") }()
+		got := []string{<-results, <-results}
+		slices.Sort(got)
+		if !slices.Equal(got, []string{"val:j", "val:k"}) {
+			t.Fatalf("results %q", got)
+		}
+		if calls := rec.snapshot(); len(calls) != 2 || !slices.Equal(slices.Sorted(slices.Values(calls[1].keys)), []string{"j", "k"}) {
+			t.Fatalf("fetch calls %+v, want k, then j and k", calls)
+		}
+	})
+
+	t.Run("a Prime that an Invalidate overtakes between its find and its insert finds the key again and stores its value", func(t *testing.T) {
+		var rec recorder
+		l := New(Config[string, string]{Fetch: rec.fetch, Capacity: 1})
+		h := l.Begin(context.Background())
+		paused, resume := pauseOnce(t, siteLeafCAS)
+		primed := make(chan struct{})
+		go func() {
+			h.Prime("k", "primed")
+			close(primed)
+		}()
+		<-paused
+		if got := mustLoad(t, h, "k"); got != "val:k" {
+			t.Fatalf("Load before Invalidate got %q", got)
+		}
+		h.Invalidate("k")
+		close(resume)
+		<-primed
+		if got := mustLoad(t, h, "k"); got != "primed" || len(rec.snapshot()) != 1 {
+			t.Fatalf("Load after Prime got %q with %d fetches", got, len(rec.snapshot()))
+		}
+	})
+
+	t.Run("a Load that loses the CAS on a marker to a Load of the same key waits on the winner, and its batch of one dead slot skips Fetch", func(t *testing.T) {
+		var rec recorder
+		l := New(Config[string, string]{Fetch: rec.fetch, Capacity: 1})
+		h := l.Begin(context.Background())
+		mustLoad(t, h, "k")
+		h.Invalidate("k")
+		paused, resume := pauseOnce(t, siteMarkerSeen)
+		loser := make(chan string)
+		go func() { loser <- mustLoad(t, h, "k") }()
+		<-paused
+		loserBatch := h.req.cur.Load()
+		if got := mustLoad(t, h, "k"); got != "val:k" {
+			t.Fatalf("winner got %q", got)
+		}
+		close(resume)
+		if got := <-loser; got != "val:k" {
+			t.Fatalf("loser got %q", got)
+		}
+		<-loserBatch.done
+		if n := rec.fetchCounts()["k"]; n != 2 {
+			t.Fatalf("k reached Fetch %d times in calls %+v", n, rec.snapshot())
+		}
+	})
+
+	t.Run("under Wait < 0, a Load that an Invalidate overtakes between its find and its insert starts over, and its batch of one dead slot skips Fetch", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var rec recorder
+			l := New(Config[string, string]{Fetch: rec.fetch, Wait: -1})
+			h := l.Begin(context.Background())
+			paused, resume := pauseOnce(t, siteLeafCAS)
+			overtaken := make(chan string)
+			go func() { overtaken <- mustLoad(t, h, "k") }()
+			<-paused
+			if got := mustLoad(t, h, "k"); got != "val:k" {
+				t.Fatalf("first Load got %q", got)
+			}
+			h.Invalidate("k")
+			close(resume)
+			if got := <-overtaken; got != "val:k" {
+				t.Fatalf("overtaken Load got %q", got)
+			}
+			synctest.Wait()
+			if calls := rec.snapshot(); len(calls) != 2 || len(calls[0].keys) != 1 || len(calls[1].keys) != 1 {
+				t.Fatalf("fetch calls %+v, want two calls with k", calls)
+			}
+		})
+	})
 }
 
 func TestReplayTraces(t *testing.T) {
@@ -402,6 +505,7 @@ type specBatch struct {
 	Fired     bool              `json:"fired"`
 	Done      bool              `json:"done"`
 	Prime     bool              `json:"prime"`
+	Marker    bool              `json:"marker"`
 }
 
 type specFetch struct {
@@ -411,7 +515,7 @@ type specFetch struct {
 var specLabelAtSite = map[hookSite]string{
 	siteFind: "Find", siteClaim: "Claim", siteRollover: "Rollover", siteLeafCAS: "LeafCAS",
 	siteChildCAS: "ChildCAS", siteDeadSlot: "DeadSlot", siteCommit: "Commit",
-	siteWaitAll: "WaitAll", sitePrimeDrop: "PrimeDrop",
+	siteWaitAll: "WaitAll", sitePrimeDrop: "PrimeDrop", siteSeal: "Seal", siteInvalidate: "Invalidate",
 }
 
 const (
@@ -445,6 +549,7 @@ type replay struct {
 	timers  map[*batch[string, string]]func()
 	batches map[int]*results[string, string]
 	batchOf map[*results[string, string]]*batch[string, string]
+	markers map[int]*leaf[string, string]
 	nodes   map[int]*node[string, string]
 }
 
@@ -453,6 +558,7 @@ func newReplay(t *testing.T, tr *specTrace) *replay {
 		t: t, tr: tr, rec: &recorder{}, arrived: make(chan arrival), actors: map[string]*actor{},
 		timers: map[*batch[string, string]]func(){}, batches: map[int]*results[string, string]{},
 		batchOf: map[*results[string, string]]*batch[string, string]{},
+		markers: map[int]*leaf[string, string]{},
 		nodes:   map[int]*node[string, string]{},
 	}
 	r.l = New(Config[string, string]{Fetch: r.rec.fetch, Wait: time.Hour, Capacity: tr.Init.Setup.Capacity})
@@ -524,6 +630,8 @@ func (r *replay) start(name string) *actor {
 			}
 		case "prime":
 			r.h.Prime(call.Keys[0], "val:"+call.Keys[0])
+		case "invalidate":
+			r.h.Invalidate(call.Keys[0])
 		}
 		a.results = got
 		r.pause(stopCallReturned)
@@ -600,7 +708,7 @@ func (r *replay) run() {
 		prev = &step.State
 	}
 	for name, call := range r.tr.Init.Setup.Calls {
-		if a, want := r.actors[name], prev.Results[name]; call.Op != "prime" && prev.PC[name] == "Done" && fmt.Sprint(a.results) != fmt.Sprint(want) {
+		if a, want := r.actors[name], prev.Results[name]; call.Op != "prime" && call.Op != "invalidate" && prev.PC[name] == "Done" && fmt.Sprint(a.results) != fmt.Sprint(want) {
 			r.t.Fatalf("%s returned %q, spec %q", name, a.results, want)
 		}
 	}
@@ -647,13 +755,21 @@ func (r *replay) compare(st *specState) error {
 			case want.Leaf[0] != 0 && lf == nil:
 				return fmt.Errorf("%s holds no leaf, spec batch %d slot %d", where, want.Leaf[0], want.Leaf[1])
 			case lf != nil:
-				wantKey := st.Batches[want.Leaf[0]-1].Keys[strconv.Itoa(want.Leaf[1])]
+				sb := &st.Batches[want.Leaf[0]-1]
+				wantKey := sb.Keys[strconv.Itoa(want.Leaf[1])]
 				if lf.slot != want.Leaf[1] || lf.key != wantKey || lf.hash != st.Setup.Hash[lf.key] {
 					return fmt.Errorf("%s leaf is slot %d key %q hash %d, spec slot %d key %q",
 						where, lf.slot, lf.key, lf.hash, want.Leaf[1], wantKey)
 				}
-				if err := bind(r.batches, want.Leaf[0], lf.r, where); err != nil {
-					return err
+				if sb.Marker != (lf.r == nil) {
+					return fmt.Errorf("%s holds a marker %v, spec %v", where, lf.r == nil, sb.Marker)
+				}
+				bound := bind(r.batches, want.Leaf[0], lf.r, where)
+				if sb.Marker {
+					bound = bind(r.markers, want.Leaf[0], lf, where)
+				}
+				if bound != nil {
+					return bound
 				}
 			}
 			if err := bind(r.nodes, want.Child, c.child.Load(), where+" child"); err != nil {

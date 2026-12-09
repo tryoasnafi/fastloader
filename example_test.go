@@ -81,6 +81,27 @@ func ExampleNewMapped() {
 	// Ada true
 }
 
+func ExampleHandle_Invalidate() {
+	names := map[int]string{1: "Ada"}
+	users := fastloader.New(fastloader.Config[int, string]{Fetch: func(_ context.Context, ids []int) ([]string, []error) {
+		vals := make([]string, len(ids))
+		for i, id := range ids {
+			vals[i] = names[id]
+		}
+		return vals, nil
+	}})
+
+	ctx := context.Background()
+	h := users.Begin(ctx)
+	before, _ := h.Load(ctx, 1)
+	names[1] = "Ada Lovelace"
+	h.Invalidate(1)
+	after, _ := h.Load(ctx, 1)
+	fmt.Println(before, "->", after)
+	// Output:
+	// Ada -> Ada Lovelace
+}
+
 func ExampleHandle_Prime() {
 	users := fastloader.New(fastloader.Config[int, string]{Fetch: fetchNames})
 

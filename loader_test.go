@@ -165,6 +165,7 @@ func TestBegin(t *testing.T) {
 			t.Fatalf("LoadAll errs %v", errs)
 		}
 		h.Prime("k", "v")
+		h.Invalidate("k")
 	})
 }
 
@@ -444,6 +445,122 @@ func TestSpareBatch(t *testing.T) {
 			if next := req.spare.Load(); next == nil || next == req.cur.Load() {
 				t.Fatalf("after claim %d the spare is %p and cur is %p", i, next, req.cur.Load())
 			}
+		}
+	})
+}
+
+func waitPublished(t *testing.T, h Handle[string, string], key string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if found, _, _ := h.req.find(key, h.req.l.hash(key)); found != nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s was never published", key)
+		}
+		time.Sleep(10 * time.Microsecond)
+	}
+}
+
+func TestInvalidate(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("a Load after Invalidate fetches the key again and gets the row written in between", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var rec recorder
+			rows := map[string]string{"k": "v1"}
+			l := New(Config[string, string]{Fetch: func(ctx context.Context, keys []string) ([]string, []error) {
+				rec.fetch(ctx, keys)
+				vals := make([]string, len(keys))
+				for i, k := range keys {
+					vals[i] = rows[k]
+				}
+				return vals, nil
+			}})
+			h := l.Begin(ctx)
+			before := mustLoad(t, h, "k")
+			rows["k"] = "v2"
+			h.Invalidate("k")
+			if after := mustLoad(t, h, "k"); before != "v1" || after != "v2" || rec.fetchCounts()["k"] != 2 {
+				t.Fatalf("Loads got %q then %q with %d fetches", before, after, rec.fetchCounts()["k"])
+			}
+		})
+	})
+
+	t.Run("Invalidate retries a key whose Load failed", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			calls := 0
+			l := New(Config[string, string]{Fetch: func(_ context.Context, keys []string) ([]string, []error) {
+				calls++
+				if calls == 1 {
+					return nil, []error{errBadKey}
+				}
+				return []string{"val:" + keys[0]}, nil
+			}})
+			h := l.Begin(ctx)
+			for range 2 {
+				if _, err := h.Load(ctx, "k"); !errors.Is(err, errBadKey) {
+					t.Fatalf("Load before Invalidate: %v", err)
+				}
+			}
+			h.Invalidate("k")
+			if got := mustLoad(t, h, "k"); got != "val:k" || calls != 2 {
+				t.Fatalf("Load after Invalidate got %q with %d fetches", got, calls)
+			}
+		})
+	})
+
+	t.Run("Invalidate then Prime stores the Prime's value, and later Loads get it without a Fetch", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var rec recorder
+			l := New(Config[string, string]{Fetch: rec.fetch})
+			h := l.Begin(ctx)
+			mustLoad(t, h, "k")
+			h.Invalidate("k")
+			h.Prime("k", "written")
+			if got := mustLoad(t, h, "k"); got != "written" || len(rec.snapshot()) != 1 {
+				t.Fatalf("Load got %q with %d fetches", got, len(rec.snapshot()))
+			}
+		})
+	})
+
+	t.Run("two Invalidates of a key make the next Load fetch it once, and one of a key the request lacks does nothing", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var rec recorder
+			l := New(Config[string, string]{Fetch: rec.fetch})
+			h := l.Begin(ctx)
+			h.Invalidate("k")
+			mustLoad(t, h, "k")
+			h.Invalidate("k")
+			h.Invalidate("k")
+			mustLoad(t, h, "k")
+			mustLoad(t, h, "k")
+			if n := rec.fetchCounts()["k"]; n != 2 {
+				t.Fatalf("k fetched %d times", n)
+			}
+		})
+	})
+
+	t.Run("Invalidate of a key in a batch still collecting keys dispatches it at once, and Invalidate then Prime stores the Prime's value", func(t *testing.T) {
+		var rec recorder
+		l := New(Config[string, string]{Fetch: rec.fetch, Wait: time.Hour})
+		h := l.Begin(ctx)
+		waiting := make(chan string)
+		go func() { waiting <- mustLoad(t, h, "k") }()
+		waitPublished(t, h, "k")
+		h.Invalidate("k")
+		select {
+		case got := <-waiting:
+			if got != "val:k" {
+				t.Fatalf("the waiting Load got %q", got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("the batch Invalidate found still collecting keys never dispatched")
+		}
+		h.Prime("k", "written")
+		if got := mustLoad(t, h, "k"); got != "written" || len(rec.snapshot()) != 1 {
+			t.Fatalf("Load got %q with %d fetches", got, len(rec.snapshot()))
 		}
 	})
 }

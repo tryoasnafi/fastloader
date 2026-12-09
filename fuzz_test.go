@@ -41,6 +41,10 @@ func (req *modelRequest) load(key string) modelResult {
 	return r
 }
 
+func (req *modelRequest) invalidate(key string) {
+	delete(req.published, key)
+}
+
 func (req *modelRequest) prime(key, val string) {
 	if _, ok := req.published[key]; !ok {
 		req.published[key] = modelResult{val: val}
@@ -58,6 +62,7 @@ func FuzzLoaderOperations(f *testing.F) {
 	f.Add([]byte{2, 1, 2, 1, 4, 3, 2, 3, 0, 5, 2, 3})
 	f.Add([]byte{3, 7, 3, 7, 2, 7, 1, 2, 0, 2, 7})
 	f.Add([]byte{2, 3, 0, 2, 3, 5, 3, 1, 2, 3, 5, 0, 1, 5})
+	f.Add([]byte{2, 7, 6, 7, 2, 7, 4, 7, 6, 7, 4, 7, 2, 7, 1, 6, 7, 2, 7})
 	f.Fuzz(func(t *testing.T, ops []byte) {
 		synctest.Test(t, func(t *testing.T) {
 			var active, wrongCtx string
@@ -91,7 +96,7 @@ func FuzzLoaderOperations(f *testing.F) {
 				}
 			}
 			for i := 0; i < len(ops); i++ {
-				switch ops[i] % 6 {
+				switch ops[i] % 7 {
 				case 0:
 					prev, prevHandle = cur, h
 					cur, h = begin()
@@ -126,6 +131,10 @@ func FuzzLoaderOperations(f *testing.F) {
 					load(i, prev, prevHandle, "k0")
 					prevHandle.Prime("k1", "primed:k1")
 					prev.prime("k1", "primed:k1")
+				case 6:
+					i++
+					h.Invalidate(arg(i))
+					cur.invalidate(arg(i))
 				}
 				if wrongCtx != "" {
 					t.Fatal(wrongCtx)

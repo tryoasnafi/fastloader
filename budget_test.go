@@ -154,6 +154,26 @@ func TestAllocationBudget(t *testing.T) {
 		}
 	})
 
+	t.Run("Invalidate allocates its marker when the key has a leaf: 1, and nothing when the key has none or a marker: 0", func(t *testing.T) {
+		l := New(Config[string, string]{Fetch: echoFetch, Capacity: 1})
+		const runs = 100
+		hs := make([]Handle[string, string], runs+1)
+		for i := range hs {
+			hs[i] = l.Begin(ctx)
+			mustLoad(t, hs[i], "k")
+		}
+		i := 0
+		if n := testing.AllocsPerRun(runs, func() { hs[i].Invalidate("k"); i++ }); n != 1 {
+			t.Fatalf("with a leaf: %v allocations", n)
+		}
+		if n := testing.AllocsPerRun(runs, func() { hs[0].Invalidate("k") }); n != 0 {
+			t.Fatalf("with a marker: %v allocations", n)
+		}
+		if n := testing.AllocsPerRun(runs, func() { hs[0].Invalidate("absent") }); n != 0 {
+			t.Fatalf("with no leaf: %v allocations", n)
+		}
+	})
+
 	t.Run("a Load that hits a done batch: 0", func(t *testing.T) {
 		l := New(Config[string, string]{Fetch: echoFetch})
 		h := l.Begin(ctx)
