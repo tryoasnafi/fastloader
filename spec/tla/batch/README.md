@@ -6,7 +6,10 @@ A request starts with no batch and no spare, so its first claimers allocate at o
 
 ```bash
 scripts/tlc_check.sh spec/tla/batch/Batch.tla  # needs Java and tla2tools.jar, see the script; AsBuilt takes about a minute
+go run ./scripts/tlaconfigs                    # rewrites every .cfg here from scripts/tlaconfigs/batch.go
 ```
+
+Edit the table in `scripts/tlaconfigs/batch.go`, not the `.cfg` files. CI fails when they differ.
 
 ## Results
 

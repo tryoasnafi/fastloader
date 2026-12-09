@@ -95,6 +95,8 @@ jobs:
         run: |
           ant -f tlatools/org.lamport.tlatools/customBuild.xml info compile compile-test dist
           cp tlatools/org.lamport.tlatools/dist/tla2tools.jar "$TLA2TOOLS"
+      # The configs are generated from scripts/tlaconfigs, so a hand edit to one fails here.
+      - run: go run ./scripts/tlaconfigs && git diff --exit-code spec/tla
       - run: scripts/tlc_check.sh spec/tla/batch/Batch.tla
       - run: scripts/tlc_check.sh spec/tla/loader/Loader.tla
       - run: scripts/loader_traces.sh
@@ -110,7 +112,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install elan
+        # A pinned release checked by digest, since the installer script always fetches the latest.
+        env:
+          ELAN_VERSION: v4.5.0
+          ELAN_SHA256: 797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
         run: |
-          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          curl -sSfL -o "$RUNNER_TEMP/elan.tar.gz" \
+            "https://github.com/leanprover/elan/releases/download/$ELAN_VERSION/elan-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$ELAN_SHA256  $RUNNER_TEMP/elan.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/elan.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/elan-init" -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - run: lake build
