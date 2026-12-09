@@ -177,7 +177,7 @@ func newLoader[K comparable, V any](cfg Config[K, V]) *Loader[K, V] {
 	case capacity == 0:
 		capacity = defaultCapacity
 	case capacity < 0 || capacity > capacityLimit:
-		panic(fmt.Sprintf("fastloader: Capacity %d is outside 1..%d", capacity, capacityLimit))
+		panic(fmt.Sprintf("fastloader: Capacity %d is outside 0..%d", capacity, capacityLimit))
 	}
 	return &Loader[K, V]{
 		fetch:    cfg.Fetch,
