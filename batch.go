@@ -245,7 +245,8 @@ func (b *batch[K, V]) seal() bool {
 	return written == claimed
 }
 
-// onTimer seals the batch when its Wait window ends.
+// onTimer runs on the timer's goroutine when the Wait window ends. A seal that completes the batch
+// executes it right there, with no goroutine of its own.
 func (b *batch[K, V]) onTimer() {
 	if b.seal() {
 		b.execute()

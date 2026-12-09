@@ -4,14 +4,14 @@ import (
 	"context"
 )
 
-// Handle is one request's view of a Loader. It is one pointer, so copying it or storing it in a
+// Handle is one request's view of a Loader. It is one pointer, and copying it or storing it in a
 // context costs no allocation. The zero Handle returns ErrZeroHandle.
 type Handle[K comparable, V any] struct {
 	req *requestState[K, V]
 }
 
-// Load resolves one key and blocks until its batch's Fetch returns, so Loads one goroutine makes
-// in a row never share a batch. Load a list with LoadAll.
+// Load resolves one key and blocks until its batch's Fetch returns. Loads one goroutine makes in
+// a row never share a batch. Load a list with LoadAll.
 //
 // When ctx ends first, Load returns ctx's error at once, and the batch's Fetch carries on for the
 // callers still waiting on it. Once every one of them has left, the Loader cancels the Fetch, or
@@ -30,9 +30,9 @@ type slotRef[K comparable, V any] struct {
 	slot int
 }
 
-// LoadAll resolves every key before waiting on any of them, so the keys the request does not have
-// yet share batches. errs is nil when every key loaded. When ctx ends, LoadAll leaves every batch
-// it still waits on, as Load does, and those keys get ctx's error.
+// LoadAll resolves every key before it waits on any of them, and the keys the request does not
+// have yet share batches. errs is nil when every key loaded. When ctx ends, LoadAll leaves every
+// batch it still waits on, as Load does, and those keys get ctx's error.
 func (h Handle[K, V]) LoadAll(ctx context.Context, keys []K) (vals []V, errs []error) {
 	vals = make([]V, len(keys))
 	if h.req == nil {
@@ -71,8 +71,8 @@ func (h Handle[K, V]) Prime(key K, val V) {
 }
 
 // Invalidate makes the next Load of key fetch it again. Call it after the request writes key's
-// row, so later Loads read the new row, or to retry a key whose Load failed. Invalidate then Prime
-// stores the Prime's value, unless a Load of key fetched it again in between.
+// row, for later Loads to read the new row, or to retry a key whose Load failed. Invalidate then
+// Prime stores the Prime's value, unless a Load of key fetched it again in between.
 //
 // A Load that starts after Invalidate returns gets a value fetched after Invalidate began, or a
 // later Prime's value. Loads already waiting on key keep the result they wait for. When key's batch

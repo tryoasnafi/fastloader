@@ -22,10 +22,10 @@ type cell[K comparable, V any] struct {
 
 type node[K comparable, V any] [cellsPerNode]cell[K, V]
 
-// leaf holds a slot's hash, key and results, in a batch or a primed. A cell that holds it
-// publishes the slot, and a lookup compares the key here without loading r. A marker is a leaf
-// whose r is nil. Invalidate swaps one in for the key's leaf, walks for other keys pass it, and the
-// next Load or Prime of the key swaps its own leaf in for it.
+// leaf holds a slot's hash, key and results. The slot sits in a batch, or in a primed value. A
+// cell that holds the leaf publishes the slot, and a lookup compares the key here without loading
+// r. A marker is a leaf whose r is nil. Invalidate swaps one in for the key's leaf, walks for other
+// keys pass it, and the next Load or Prime of the key swaps its own leaf in for it.
 type leaf[K comparable, V any] struct {
 	hash uint64
 	key  K

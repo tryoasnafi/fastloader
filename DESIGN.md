@@ -6,7 +6,7 @@ The README states fastloader's guarantees. This file explains how the code uphol
 
 `Loader` holds only what every request shares: Fetch, the config and a hash seed. Nothing writes it after `New`. `Begin` allocates a `requestState` with the request's context, the root of its trie, and pointers to the open batch called `cur` and a spare batch. Both stay nil until the first claim allocates the first batch and the spare behind it. A `Handle` is a pointer to that state and nothing else, so it fits in a context value without an allocation.
 
-Nothing a request writes is shared with another request, so two requests on one Loader contend on nothing.
+Nothing a request writes is shared with another request. Two requests on one Loader contend on nothing.
 
 ## The batch word
 
@@ -32,7 +32,7 @@ Batches used to allocate room for `Capacity` keys up front, so claimers could wr
 
 A claimer that finds the open batch sealed has to publish a new one. Allocating it on the spot would let every racer allocate, so each request keeps one spare batch. The claimer takes the spare with `Swap`, which makes it the spare's only owner, writes its own key into slot 0, and CASes it into `cur`. The winner arms the timer and allocates the next spare. A loser puts its batch back as the spare.
 
-A claimer that finds no spare, because another claimer holds it, retries up to 64 times before allocating its own. The request's first batch has no spare before it, so it is allocated at once.
+A claimer that finds no spare, because another claimer holds it, retries up to 64 times before allocating its own. The request's first batch has no spare before it and is allocated at once.
 
 ## The trie
 

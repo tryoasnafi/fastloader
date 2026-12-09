@@ -1,4 +1,4 @@
-// Package fastloader batches and dedups the key lookups of one request, without locks.
+// Package fastloader batches and deduplicates the key lookups of one request, without locks.
 //
 // One [Loader] serves every request. Each request calls [Loader.Begin] with its context and loads
 // through the [Handle] it returns. Loads that arrive within [Config.Wait] of a batch's first Load
@@ -60,8 +60,8 @@ var ErrNotFound = errors.New("fastloader: key not found")
 // middleware calling Begin never set.
 var ErrZeroHandle = errors.New("fastloader: zero Handle, get one from Loader.Begin")
 
-// PanicError is every key's error when Fetch panics. Its message holds only the panic value, so a
-// handler that shows err.Error() to clients does not leak the stack. Log Stack instead.
+// PanicError is every key's error when Fetch panics. Its message holds only the panic value, and a
+// handler that shows err.Error() to clients leaks no stack. Log Stack instead.
 type PanicError struct {
 	Value any
 	Stack []byte
@@ -86,13 +86,13 @@ const (
 // constant negative and fails the build.
 const _ = uint64(word.MaxCapacity - capacityLimit)
 
-// Config configures a Loader. New fixes it for the Loader's life, and every request shares it, so
-// an entity that needs its own Wait, Capacity or MaxFetches needs its own Loader.
+// Config configures a Loader. New fixes it for the Loader's life, and every request shares it. An
+// entity that needs its own Wait, Capacity or MaxFetches needs its own Loader.
 type Config[K comparable, V any] struct {
 	// Fetch resolves unique keys and returns results in key order.
 	// ctx derives from the Begin ctx, and the Loader cancels it once every caller waiting on the
 	// batch has left. Pass it to the query, and the query stops when nobody wants its rows.
-	// len(vals) must equal len(keys), unless every key has an error, so a key with no value keeps
+	// len(vals) must equal len(keys), unless every key has an error. A key with no value keeps
 	// its slot with a zero value and its own error.
 	// errs may be nil, one error for the whole batch, or one per key.
 	// A database query whose row order does not follow keys belongs in NewMapped.
@@ -103,10 +103,9 @@ type Config[K comparable, V any] struct {
 	// Wait is the coalescing window before an open batch seals (default 1ms).
 	// Wait < 0 disables coalescing and dispatches each Load at once.
 	Wait time.Duration
-	// Capacity is the most keys per batch before it seals (default 64, max 65536), so it caps the
+	// Capacity is the most keys per batch before it seals (default 64, max 65536), and the most
 	// keys one Fetch call sees. Past its 8 inline slots, a batch allocates slots in doubling
-	// chunks as keys claim them, so its memory follows the keys it holds, not Capacity. It does
-	// not cap how many Fetch calls run at once.
+	// chunks as keys claim them. Its memory follows the keys it holds, not Capacity.
 	Capacity int
 	// MaxFetches caps the Fetch calls running at once across every request of the Loader
 	// (default 0, no cap). A batch past the cap waits for a running Fetch to return, and a batch
@@ -210,13 +209,13 @@ func newLoader[K comparable, V any](cfg Config[K, V]) *Loader[K, V] {
 
 // Begin starts a request. Every Fetch for it runs under a ctx derived from requestCtx. Once
 // requestCtx ends, a Load of a key the request does not have yet fails with requestCtx's error,
-// and keys it already holds keep their values. Each Begin dedups on its own, so call it once per
-// request and pass the Handle down, usually in a context value.
+// and keys it already holds keep their values. Each Begin deduplicates on its own. Call it once
+// per request and pass the Handle down, usually in a context value.
 func (l *Loader[K, V]) Begin(requestCtx context.Context) Handle[K, V] {
 	return Handle[K, V]{req: &requestState[K, V]{l: l, ctx: requestCtx}}
 }
 
-// requestState is one request's batching state.
+// requestState holds everything one request writes. Another request never touches it.
 type requestState[K comparable, V any] struct {
 	_ cacheline.Pad
 
