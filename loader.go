@@ -34,9 +34,8 @@
 //     [Handle.Invalidate] to fetch the key again after a write, or to retry a failure.
 //   - A Handle keeps every key it loaded, and its value, until the request ends, and Invalidate
 //     frees nothing. A job that walks a whole table should Begin a Handle per chunk of keys.
-//   - Nothing caps how many Fetch calls run at once, since [Config.Capacity] bounds the keys in one
-//     call. A database/sql pool queues the queries past its limit; for another backend, cap the
-//     calls inside Fetch with a semaphore that every request shares.
+//   - [Config.Capacity] bounds the keys in one Fetch call, not how many calls run at once. Set
+//     [Config.MaxFetches] to cap those across every request.
 //   - A key the request does not have waits up to [Config.Wait] for its Fetch, and Loads one
 //     goroutine makes in a row never share a batch. Load a list with [Handle.LoadAll].
 package fastloader
@@ -88,7 +87,7 @@ const (
 const _ = uint64(word.MaxCapacity - capacityLimit)
 
 // Config configures a Loader. New fixes it for the Loader's life, and every request shares it, so
-// an entity that needs its own Wait or Capacity needs its own Loader.
+// an entity that needs its own Wait, Capacity or MaxFetches needs its own Loader.
 type Config[K comparable, V any] struct {
 	// Fetch resolves unique keys and returns results in key order.
 	// ctx derives from the Begin ctx, and the Loader cancels it once every caller waiting on the
@@ -109,6 +108,11 @@ type Config[K comparable, V any] struct {
 	// chunks as keys claim them, so its memory follows the keys it holds, not Capacity. It does
 	// not cap how many Fetch calls run at once.
 	Capacity int
+	// MaxFetches caps the Fetch calls running at once across every request of the Loader
+	// (default 0, no cap). A batch past the cap waits for a running Fetch to return, and a batch
+	// whose callers all leave while it waits never calls Fetch. A Fetch that loads through a
+	// Handle of its own Loader can deadlock once such Fetch calls hold every place.
+	MaxFetches int
 }
 
 // Loader holds the configuration every request shares. It is safe for concurrent use, never
@@ -118,10 +122,12 @@ type Loader[K comparable, V any] struct {
 	wait     time.Duration
 	capacity uint64
 	seed     maphash.Seed
+	// fetchSlots holds one value per running Fetch call, nil when MaxFetches is 0.
+	fetchSlots chan struct{}
 }
 
-// New creates a Loader backed by cfg.Fetch. It panics if cfg.Fetch is nil or cfg.Capacity is
-// outside 0..65536.
+// New creates a Loader backed by cfg.Fetch. It panics if cfg.Fetch is nil, cfg.Capacity is
+// outside 0..65536, or cfg.MaxFetches is negative.
 func New[K comparable, V any](cfg Config[K, V]) *Loader[K, V] {
 	if cfg.Fetch == nil {
 		panic("fastloader: Config.Fetch is nil")
@@ -131,8 +137,8 @@ func New[K comparable, V any](cfg Config[K, V]) *Loader[K, V] {
 
 // NewMapped creates a Loader backed by a map-returning fetch. A non-nil err applies
 // to every key. A key in keyErrs gets that error. Any other key missing from vals
-// gets ErrNotFound. It panics if cfg.Fetch is set, fetch is nil, or cfg.Capacity is outside
-// 0..65536.
+// gets ErrNotFound. It panics if cfg.Fetch is set, fetch is nil, cfg.Capacity is outside
+// 0..65536, or cfg.MaxFetches is negative.
 func NewMapped[K comparable, V any](
 	cfg Config[K, V],
 	fetch func(ctx context.Context, keys []K) (vals map[K]V, keyErrs map[K]error, err error),
@@ -186,11 +192,19 @@ func newLoader[K comparable, V any](cfg Config[K, V]) *Loader[K, V] {
 	case capacity < 0 || capacity > capacityLimit:
 		panic(fmt.Sprintf("fastloader: Capacity %d is outside 0..%d", capacity, capacityLimit))
 	}
+	var fetchSlots chan struct{}
+	switch {
+	case cfg.MaxFetches < 0:
+		panic(fmt.Sprintf("fastloader: MaxFetches %d is negative", cfg.MaxFetches))
+	case cfg.MaxFetches > 0:
+		fetchSlots = make(chan struct{}, cfg.MaxFetches)
+	}
 	return &Loader[K, V]{
-		fetch:    cfg.Fetch,
-		wait:     wait,
-		capacity: uint64(capacity),
-		seed:     maphash.MakeSeed(),
+		fetch:      cfg.Fetch,
+		wait:       wait,
+		capacity:   uint64(capacity),
+		seed:       maphash.MakeSeed(),
+		fetchSlots: fetchSlots,
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/tryoasnafi/fastloader"
 )
@@ -145,4 +146,40 @@ func ExampleHandle_Prime() {
 	fmt.Println(name, err)
 	// Output:
 	// user 1 <nil>
+}
+
+func ExampleConfig_maxFetches() {
+	var mu sync.Mutex
+	running, most := 0, 0
+	users := fastloader.New(fastloader.Config[int, string]{
+		MaxFetches: 1,
+		Fetch: func(_ context.Context, ids []int) ([]string, []error) {
+			mu.Lock()
+			running++
+			most = max(most, running)
+			mu.Unlock()
+			time.Sleep(time.Millisecond)
+			mu.Lock()
+			running--
+			mu.Unlock()
+			names := make([]string, len(ids))
+			for i, id := range ids {
+				names[i] = fmt.Sprint("user ", id)
+			}
+			return names, nil
+		},
+	})
+
+	names := make([]string, 3)
+	var requests sync.WaitGroup
+	for i := range names {
+		requests.Go(func() {
+			h := users.Begin(context.Background())
+			names[i], _ = h.Load(context.Background(), i+1)
+		})
+	}
+	requests.Wait()
+	fmt.Println(names, "at most", most, "Fetch at once")
+	// Output:
+	// [user 1 user 2 user 3] at most 1 Fetch at once
 }

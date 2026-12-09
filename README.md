@@ -51,6 +51,7 @@ Each guarantee names the test, proof or model-checked property that fails if the
 | A Fetch that returns the wrong number of results, or that sorts or overwrites its keys, fails the entire batch with `ErrFetchContract`. No key receives another key's value. | `TestFetchResults`, and a Lean proof over every combination of result lengths |
 | A Fetch that panics fails its batch with `*PanicError`. The error message contains only the panic value, so a handler that returns `err.Error()` to a client does not expose the stack trace. | `TestFetchResults` |
 | Requests never share cached values. One Loader serves all requests, and each `Begin` creates its own trie and batches. | `TestBegin` |
+| No more than `MaxFetches` Fetch calls run at once. A batch whose callers all leave while it waits for a place never calls Fetch. | `TestMaxFetches` |
 | A Load of a key whose batch has completed acquires no lock and performs no allocation. The library contains no mutex. Batches and the deduplicating trie use atomic operations only, as [DESIGN.md](DESIGN.md) describes. | `TestAllocationBudget` |
 | Keys may be of any comparable type, including structs such as `{User, Relation, Object}`. | [examples/authz](examples/authz) |
 
@@ -167,26 +168,21 @@ if errors.Is(err, errTimeout) {
 | `Fetch` | required | Resolves a batch of unique keys. Its context derives from the request's and ends once every caller waiting on the batch has left. `errs` may be nil, a single error for the whole batch, or one error per key. Fetch must not modify `keys` and must return newly allocated slices. A Fetch that modifies `keys` fails its batch with `ErrFetchContract`. |
 | `Wait` | 1 ms | The time a batch remains open after its first Load. A negative value dispatches every Load immediately. |
 | `Capacity` | 64 | The maximum number of keys per batch, and therefore per Fetch call, up to 65,536. Set it below the backend's per-call limit. A batch allocates slots only as keys claim them, so a large Capacity adds little cost to a batch that remains small. |
+| `MaxFetches` | 0, no cap | The maximum number of Fetch calls running at once, across all requests that share the Loader. A batch beyond the cap waits for a running Fetch to return, and a batch whose callers all leave while it waits never calls Fetch. |
 
-`New` and `NewMapped` fix Wait and Capacity for the lifetime of the Loader, and all requests share them. Entities that require different settings require separate Loaders.
+`New` and `NewMapped` fix Wait, Capacity and MaxFetches for the lifetime of the Loader, and all requests share them. Entities that require different settings require separate Loaders.
 
 ### Concurrent Fetch calls
 
-Capacity limits the number of keys in one Fetch call, not the number of Fetch calls in flight. Set it as high as the query permits. An `IN (...)` list binds one parameter per key, whereas Postgres's `= ANY($1)` binds the entire list as a single array. A `database/sql` pool configured with `SetMaxOpenConns` already queues queries beyond its limit. For a backend without such a limit, such as an HTTP API, a semaphore inside Fetch, shared by all requests, bounds the number of concurrent calls:
+Capacity limits the number of keys in one Fetch call, not the number of Fetch calls in flight. Set it as high as the query permits. An `IN (...)` list binds one parameter per key, whereas Postgres's `= ANY($1)` binds the entire list as a single array.
+
+`MaxFetches` limits the Fetch calls in flight, across every request that shares the Loader. A `database/sql` pool configured with `SetMaxOpenConns` already queues queries beyond its limit, and drops a queued query whose context ends. For a backend without such a limit, such as an HTTP API that serves 8 calls at once, set MaxFetches:
 
 ```go
-var apiSlots = make(chan struct{}, 8) // calls the API may serve at once, across all requests
-
-func fetchProfiles(ctx context.Context, ids []int) (map[int]Profile, map[int]error, error) {
-	select {
-	case apiSlots <- struct{}{}:
-	case <-ctx.Done():
-		return nil, nil, ctx.Err()
-	}
-	defer func() { <-apiSlots }()
-	return api.Profiles(ctx, ids)
-}
+var profiles = fastloader.NewMapped(fastloader.Config[int, Profile]{MaxFetches: 8}, api.Profiles)
 ```
+
+A batch that waits for a place keeps its callers' cancellation: when all of them leave, it drops out of line without calling Fetch. A Fetch that loads through a Handle of its own Loader can deadlock once such Fetch calls hold every place.
 
 ## Errors
 
@@ -204,7 +200,7 @@ The package documentation lists the same limitations.
 1. **Shared values.** Every caller of a key within a request receives the same value. A caller that modifies a pointer, map or slice obtained from a Load modifies it for every other caller. Treat such values as read-only, or copy them before modifying them.
 2. **Retained results.** A Handle retains a key's first result, value or error, for the remainder of the request, and later Loads of the key return it without a Fetch. To fetch the key again after a write, or to retry a failure, call `Invalidate`, as described in [Writes and retries](#writes-and-retries).
 3. **Memory retained until the request ends.** A Handle retains every key it has loaded, with its value, until the request ends, and `Invalidate` releases nothing. Each key's leaf, 24 bytes plus the key, resides in its batch, so the request also retains every batch it created, each with its cache-line padding and 8 inline slots whether it holds 1 key or 64. The trie allocates a 256-byte node the first time a key lands on a cell occupied by another key, and `BenchmarkTrie` reports these bytes as `trie-B/key`. A job that traverses an entire table should call `Begin` for each chunk of keys, so that each chunk can be reclaimed.
-4. **Unbounded concurrent Fetch calls.** A LoadAll of 10,000 keys at Capacity 64 can run up to 157 Fetch calls concurrently, one per batch. A semaphore inside Fetch bounds them, as [Concurrent Fetch calls](#concurrent-fetch-calls) shows.
+4. **Concurrent Fetch calls are unbounded by default.** A LoadAll of 10,000 keys at Capacity 64 can run up to 157 Fetch calls concurrently, one per batch. Set `MaxFetches` to bound them, as [Concurrent Fetch calls](#concurrent-fetch-calls) describes.
 5. **Batching latency.** A key the request does not yet hold waits up to `Wait` before its Fetch starts, and consecutive Loads from one goroutine never share a batch. Load lists with `LoadAll`. A Loader that only deduplicates can set a negative Wait.
 
 The cache lasts one request. Cache values that must outlive a request inside Fetch.
@@ -226,6 +222,7 @@ The cache lasts one request. Cache values that must outlive a request inside Fet
 | The first 8 keys of a batch | 0, as their slots are inline in the batch |
 | Each chunk of slots beyond the first 8, holding 8, 16, 32 and so on | 2 |
 | A Fetch call: the keys it receives, and its context with the function that cancels it | 3 |
+| A Fetch call that waits for a place under `MaxFetches` | 1 more, the channel its context's `Done` returns |
 | A new key that lands in an empty trie cell | 0 |
 | A new key that lands on a cell held by another key, with no node below it yet | 1, a 256-byte node |
 

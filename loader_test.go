@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -78,6 +79,7 @@ func TestConfig(t *testing.T) {
 		"New with a nil Fetch":            func() { New(Config[string, string]{}) },
 		"NewMapped with Config.Fetch set": func() { NewMapped(Config[string, string]{Fetch: fetch}, mapped) },
 		"Capacity above 65536":            func() { New(Config[string, string]{Fetch: fetch, Capacity: capacityLimit + 1}) },
+		"negative MaxFetches":             func() { New(Config[string, string]{Fetch: fetch, MaxFetches: -1}) },
 	} {
 		t.Run(name+" panics", func(t *testing.T) {
 			defer func() {
@@ -690,6 +692,115 @@ func TestAbandon(t *testing.T) {
 			synctest.Wait()
 			if n := completed.Load(); n != 0 {
 				t.Fatalf("%d Fetch calls ran to the end for batches nobody waited on", n)
+			}
+		})
+	})
+}
+
+func TestMaxFetches(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("no more than MaxFetches Fetch calls run at once across requests", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var running, peak atomic.Int32
+			l := New(Config[string, string]{Wait: -1, MaxFetches: 2, Fetch: func(_ context.Context, keys []string) ([]string, []error) {
+				now := running.Add(1)
+				for old := peak.Load(); now > old && !peak.CompareAndSwap(old, now); old = peak.Load() {
+				}
+				time.Sleep(time.Second)
+				running.Add(-1)
+				return []string{"val:" + keys[0]}, nil
+			}})
+			results := make(chan string, 6)
+			for i := range 6 {
+				h := l.Begin(ctx)
+				go func() { results <- mustLoad(t, h, strconv.Itoa(i)) }()
+			}
+			got := make([]string, 0, 6)
+			for range 6 {
+				got = append(got, <-results)
+			}
+			slices.Sort(got)
+			if want := []string{"val:0", "val:1", "val:2", "val:3", "val:4", "val:5"}; !slices.Equal(got, want) {
+				t.Fatalf("results %q", got)
+			}
+			if n := peak.Load(); n != 2 {
+				t.Fatalf("%d Fetch calls ran at once, want 2", n)
+			}
+		})
+	})
+
+	t.Run("a batch whose callers all leave while it waits for a place never calls Fetch, and the next Load of its key fetches it", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			release := make(chan struct{})
+			var rec recorder
+			l := New(Config[string, string]{Wait: -1, MaxFetches: 1, Fetch: func(fetchCtx context.Context, keys []string) ([]string, []error) {
+				if keys[0] == "slow" {
+					<-release
+				}
+				return rec.fetch(fetchCtx, keys)
+			}})
+			slow := make(chan string, 1)
+			go func() { slow <- mustLoad(t, l.Begin(ctx), "slow") }()
+			synctest.Wait()
+			h := l.Begin(ctx)
+			loadCtx, cancel := context.WithCancel(ctx)
+			loadErr := make(chan error)
+			go func() {
+				_, err := h.Load(loadCtx, "queued")
+				loadErr <- err
+			}()
+			synctest.Wait()
+			cancel()
+			if err := <-loadErr; !errors.Is(err, context.Canceled) {
+				t.Fatalf("the leaving Load got %v, want context.Canceled", err)
+			}
+			close(release)
+			if got := <-slow; got != "val:slow" {
+				t.Fatalf("the slow Load got %q", got)
+			}
+			synctest.Wait()
+			if calls := rec.snapshot(); len(calls) != 1 || calls[0].keys[0] != "slow" {
+				t.Fatalf("fetch calls %+v, want only the slow one", calls)
+			}
+			if got := mustLoad(t, h, "queued"); got != "val:queued" {
+				t.Fatalf("the next Load got %q", got)
+			}
+		})
+	})
+
+	t.Run("a batch waiting for a place when its request ctx ends fails with the request ctx's error", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			release := make(chan struct{})
+			var rec recorder
+			l := New(Config[string, string]{Wait: -1, MaxFetches: 1, Fetch: func(fetchCtx context.Context, keys []string) ([]string, []error) {
+				if keys[0] == "slow" {
+					<-release
+				}
+				return rec.fetch(fetchCtx, keys)
+			}})
+			slow := make(chan string, 1)
+			go func() { slow <- mustLoad(t, l.Begin(ctx), "slow") }()
+			synctest.Wait()
+			requestCtx, endRequest := context.WithCancel(ctx)
+			h := l.Begin(requestCtx)
+			loadErr := make(chan error)
+			go func() {
+				_, err := h.Load(ctx, "queued")
+				loadErr <- err
+			}()
+			synctest.Wait()
+			endRequest()
+			if err := <-loadErr; !errors.Is(err, context.Canceled) {
+				t.Fatalf("the queued Load got %v, want context.Canceled", err)
+			}
+			close(release)
+			if got := <-slow; got != "val:slow" {
+				t.Fatalf("the slow Load got %q", got)
+			}
+			synctest.Wait()
+			if calls := rec.snapshot(); len(calls) != 1 {
+				t.Fatalf("fetch calls %+v, want only the slow one", calls)
 			}
 		})
 	})

@@ -100,6 +100,8 @@ No caller may get an abandoned batch's result, because it is the error of a ctx 
 
 The request's ctx is different, because it belongs to every caller. Once it ends, a Load of a key the request does not yet hold fails with its error, and a batch that starts after it ended caches that error.
 
+`MaxFetches` gives the Loader a buffered channel with that many places, which every request shares. `execute` takes a place after it sets the running bit. A batch waiting for a place is then cancelled the way a running Fetch is: its last leave cancels its ctx, and the batch drops out of line without calling Fetch. It gives the place back as soon as Fetch returns. It first tries the channel without blocking, because only a batch that has to wait needs its ctx's `Done`, and `Done` allocates a channel.
+
 Fetch's ctx costs 2 allocations per Fetch call, the `cancelCtx` and its cancel func.
 
 ## Memory layout
@@ -116,6 +118,7 @@ Fields written on the hot path sit between cache-line pads, 128 bytes on amd64, 
 | A chunk CAS lost to another claimer, past the 8 inline slots the spec stays within | `TestForcedInterleavings` |
 | A leave between `execute`'s abandoned check and its running bit, or between its finished bit and its close of `done`, each one spec step | `TestForcedInterleavings` |
 | A cancelled Fetch, a skipped one, and a caller that stays | `TestAbandon` |
+| The cap on Fetch calls in flight, shared by every request | `TestMaxFetches` |
 | Word bit arithmetic | `spec/lean/Fastloader/Word.lean` and `TestWord` |
 | Result normalization | `spec/lean/Fastloader/Normalize.lean` and `TestResults` |
 | Allocation counts | `TestAllocationBudget` |

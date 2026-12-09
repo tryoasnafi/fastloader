@@ -48,7 +48,10 @@
 \*   forces both. Three callers leaving one batch, whose state space outgrew the run; two callers
 \*   cover a leave beside a waiter and a last leave. Endless Invalidates, or endless Loads of a key
 \*   that each leave before another Load joins their batch, the only ways a Load restarts forever.
-\*   Sizes beyond 4 callers, 3 keys, 3 trie levels and Capacity 2.
+\*   Config.MaxFetches, which couples requests only in time: a batch waiting for a place has its
+\*   running bit set, so a leave cancels it as it cancels a running Fetch, and the code then skips
+\*   a Fetch the spec logs at Start, so the code makes no Fetch call the spec does not. Sizes
+\*   beyond 4 callers, 3 keys, 3 trie levels and Capacity 2.
 \*
 \* One request on a fastloader Loader: the trie, Prime and Invalidate (trie.go), claim, rollover,
 \* execute, join and leave (batch.go), and LoadAll (handle.go). Requests share nothing but the

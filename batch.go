@@ -303,8 +303,39 @@ func (b *batch[K, V]) execute() {
 		b.err = errAbandoned
 		return
 	}
+	holdsSlot := false
+	if l.fetchSlots != nil {
+		select {
+		case l.fetchSlots <- struct{}{}:
+			holdsSlot = true
+		default:
+			// Past MaxFetches the batch waits here with runningBit set, so its last leave cancels
+			// fetchCtx and the batch gives up its place in line without calling Fetch. Done
+			// allocates its channel, which a batch that finds a free slot never needs.
+			select {
+			case l.fetchSlots <- struct{}{}:
+				holdsSlot = true
+			case <-fetchCtx.Done():
+			}
+		}
+	}
+	if fetchCtx.Err() != nil {
+		if holdsSlot {
+			<-l.fetchSlots
+		}
+		cancel(nil)
+		if b.waiters.Or(finishedBit)&abandonedBit != 0 {
+			b.err = errAbandoned
+		} else {
+			b.err = ctx.Err()
+		}
+		return
+	}
 	before := keysChecksum(l.seed, keys)
 	vals, errs, panicErr := callFetch(l.fetch, fetchCtx, keys)
+	if holdsSlot {
+		<-l.fetchSlots
+	}
 	hookExecute(siteFinish, b)
 	abandoned := b.waiters.Or(finishedBit)&abandonedBit != 0
 	cancel(nil)
