@@ -63,6 +63,7 @@ func FuzzLoaderOperations(f *testing.F) {
 	f.Add([]byte{3, 7, 3, 7, 2, 7, 1, 2, 0, 2, 7})
 	f.Add([]byte{2, 3, 0, 2, 3, 5, 3, 1, 2, 3, 5, 0, 1, 5})
 	f.Add([]byte{2, 7, 6, 7, 2, 7, 4, 7, 6, 7, 4, 7, 2, 7, 1, 6, 7, 2, 7})
+	f.Add([]byte{7, 3, 2, 3, 7, 3, 7, 4, 4, 4, 2, 4, 3, 7, 4, 5, 7, 5})
 	f.Fuzz(func(t *testing.T, ops []byte) {
 		synctest.Test(t, func(t *testing.T) {
 			var active, wrongCtx string
@@ -96,7 +97,7 @@ func FuzzLoaderOperations(f *testing.F) {
 				}
 			}
 			for i := 0; i < len(ops); i++ {
-				switch ops[i] % 7 {
+				switch ops[i] % 8 {
 				case 0:
 					prev, prevHandle = cur, h
 					cur, h = begin()
@@ -135,6 +136,20 @@ func FuzzLoaderOperations(f *testing.F) {
 					i++
 					h.Invalidate(arg(i))
 					cur.invalidate(arg(i))
+				case 7:
+					i++
+					key := arg(i)
+					gone, cancel := context.WithCancel(context.Background())
+					cancel()
+					active = cur.name
+					v, err := h.Load(gone, key)
+					want, ok := cur.published[key]
+					if !ok {
+						want = modelResult{err: context.Canceled}
+					}
+					if !sameResult(modelResult{v, err}, want) {
+						t.Fatalf("op %d Load(%s) after its ctx ended = %q %v, want %q %v", i, key, v, err, want.val, want.err)
+					}
 				}
 				if wrongCtx != "" {
 					t.Fatal(wrongCtx)

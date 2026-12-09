@@ -67,10 +67,10 @@ func (req *requestState[K, V]) find(key K, hash uint64) (*leaf[K, V], *cell[K, V
 }
 
 // insert publishes mine from cell c, where find stopped and saw seen, key's marker or nil. It
-// returns mine, or the leaf of a Load or Prime of the same key that published first. It returns nil
-// on a marker newer than seen: an Invalidate swapped out key's leaf after find, so the caller must
-// find key again.
-func insert[K comparable, V any](c *cell[K, V], shift uint, mine, seen *leaf[K, V]) *leaf[K, V] {
+// returns mine, or the leaf of a Load or Prime of the same key that published first, with the cell
+// that holds it. It returns nil on a marker newer than seen: an Invalidate swapped out key's leaf
+// after find, so the caller must find key again.
+func insert[K comparable, V any](c *cell[K, V], shift uint, mine, seen *leaf[K, V]) (*leaf[K, V], *cell[K, V]) {
 	key := mine.key
 	for {
 		hookAt(siteLeafCAS)
@@ -78,20 +78,20 @@ func insert[K comparable, V any](c *cell[K, V], shift uint, mine, seen *leaf[K, 
 		if cur == nil {
 			hookAt(siteLeafEmpty)
 			if c.leaf.CompareAndSwap(nil, mine) {
-				return mine
+				return mine, c
 			}
 			cur = c.leaf.Load()
 		}
 		if cur.holds(key, mine.hash) {
 			if cur.r != nil {
-				return cur
+				return cur, c
 			}
 			if cur != seen {
-				return nil
+				return nil, c
 			}
 			hookAt(siteMarkerSeen)
 			if c.leaf.CompareAndSwap(cur, mine) {
-				return mine
+				return mine, c
 			}
 			// A Load or Prime of the key swapped its leaf in for the marker first. Look again.
 			continue
@@ -111,16 +111,21 @@ func insert[K comparable, V any](c *cell[K, V], shift uint, mine, seen *leaf[K, 
 	}
 }
 
-// resolve returns the slot the caller waits on, the key's leaf or a slot it claims and publishes.
-// Hashing already happened, so nothing here can panic.
+// resolve returns the slot the caller waits on, the key's leaf or a slot it claims and publishes,
+// with the caller counted as one of its batch's waiters. Hashing already happened, so nothing here
+// can panic.
 func (req *requestState[K, V]) resolve(key K, hash uint64) (*results[K, V], int) {
 	for {
 		found, c, shift := req.find(key, hash)
 		if found != nil && found.r != nil {
-			return found.r, found.slot
+			if found.r.join() {
+				return found.r, found.slot
+			}
+			req.swapInMarker(found, c)
+			continue
 		}
 		b, mine := req.claim(key, hash)
-		won := insert(c, shift, mine, found)
+		won, wonCell := insert(c, shift, mine, found)
 		if won != mine {
 			// Nobody waits on this slot, so mark it dead. A Load or Prime of the same key published
 			// first, maybe into another batch, or an Invalidate came between find and insert.
@@ -140,11 +145,17 @@ func (req *requestState[K, V]) resolve(key K, hash uint64) (*results[K, V], int)
 			}
 			dead.add(mine.slot)
 		}
+		// Join before the commit, so the batch cannot run before its claimers count as waiters.
+		joined := won != nil && won.r.join()
 		b.commit()
-		if won != nil {
+		if joined {
 			return won.r, won.slot
 		}
-		// The swapped-out leaf may sit in this slot's batch, so a slot here would send the key to
+		if won != nil {
+			// Every caller waiting on won's batch left before this one joined.
+			req.swapInMarker(won, wonCell)
+		}
+		// A swapped-out leaf may sit in this slot's batch, so a slot here would send the key to
 		// one Fetch twice. Start over from a find that sees the new marker.
 	}
 }
@@ -164,15 +175,19 @@ var closedDone = func() chan struct{} {
 	return c
 }()
 
-// prime publishes key and val unless the request already has a leaf for key. A marker counts as
-// none.
+// prime publishes key and val unless the request already has a result for key. A marker, or the
+// leaf of an abandoned batch, counts as none.
 func (req *requestState[K, V]) prime(key K, val V, hash uint64) {
 	var pr *primed[K, V]
 	for {
 		found, c, shift := req.find(key, hash)
 		if found != nil && found.r != nil {
-			hookAt(sitePrimeDrop)
-			return
+			if !found.r.abandoned() {
+				hookAt(sitePrimeDrop)
+				return
+			}
+			req.swapInMarker(found, c)
+			continue
 		}
 		if pr == nil {
 			pr = &primed[K, V]{}
@@ -180,32 +195,43 @@ func (req *requestState[K, V]) prime(key K, val V, hash uint64) {
 			pr.r.vals, pr.r.done = pr.val[:], closedDone
 			pr.leaf = leaf[K, V]{hash: hash, key: key, r: &pr.r}
 		}
-		won := insert(c, shift, &pr.leaf, found)
+		won, wonCell := insert(c, shift, &pr.leaf, found)
 		if won == &pr.leaf {
 			return
 		}
 		if won != nil {
-			hookAt(sitePrimeDrop)
-			return
+			if !won.r.abandoned() {
+				hookAt(sitePrimeDrop)
+				return
+			}
+			req.swapInMarker(won, wonCell)
 		}
-		// An Invalidate swapped in a marker after find. Find it again.
+		// An Invalidate swapped in a marker after find, or an abandoned leaf is gone. Find again.
 	}
 }
 
-// invalidate swaps a marker in for key's leaf, so the next Load or Prime of key publishes a leaf
-// of its own. A key with no leaf, or a marker already, is left alone.
+// invalidate swaps a marker in for key's leaf. A key with no leaf, or a marker already, is left
+// alone.
 func (req *requestState[K, V]) invalidate(key K, hash uint64) {
 	found, c, _ := req.find(key, hash)
 	if found == nil || found.r == nil {
 		return
 	}
+	req.swapInMarker(found, c)
+}
+
+// swapInMarker CASes a marker in for lf, its key's leaf in cell c, so the next Load or Prime of the
+// key publishes a leaf of its own. Invalidate calls it, and so does a caller that meets the leaf of
+// an abandoned batch.
+func (req *requestState[K, V]) swapInMarker(lf *leaf[K, V], c *cell[K, V]) {
 	// Seal the leaf's batch if it is still open, or a Load that finds the marker could claim a slot
 	// beside the leaf's and one Fetch would get the key twice. A batch past req.cur is sealed.
 	hookAt(siteSeal)
-	if b := req.cur.Load(); b != nil && found.r == &b.results && b.seal() {
+	if b := req.cur.Load(); b != nil && lf.r == &b.results && b.seal() {
 		go b.execute()
 	}
 	hookAt(siteInvalidate)
-	// Only an Invalidate swaps out a leaf, so a lost CAS means another one did it first.
-	c.leaf.CompareAndSwap(found, &leaf[K, V]{hash: hash, key: key})
+	// Only swapInMarker swaps out a leaf, and only for a marker, so a lost CAS means another call
+	// did it first.
+	c.leaf.CompareAndSwap(lf, &leaf[K, V]{hash: lf.hash, key: lf.key})
 }

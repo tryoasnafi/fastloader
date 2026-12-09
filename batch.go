@@ -2,6 +2,7 @@ package fastloader
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"hash/maphash"
 	"math/bits"
@@ -24,7 +25,66 @@ type results[K comparable, V any] struct {
 	errs    []error
 	err     error
 	slotIdx []int
+
+	// waiters counts the callers waiting on the batch in its low bits, beside abandonedBit,
+	// runningBit and finishedBit. A primed result keeps it 0.
+	waiters atomic.Uint64
+	// cancelFetch cancels the running Fetch. execute writes it before the Or that sets runningBit,
+	// and a leave reads it only after its CAS saw that bit.
+	cancelFetch context.CancelCauseFunc
 }
+
+const (
+	// abandonedBit is set by the leave that takes the count to 0 before execute finishes. Nobody
+	// uses an abandoned batch's results; the next Load of its keys fetches them again.
+	abandonedBit uint64 = 1 << 63
+	// runningBit is set once cancelFetch is, just before execute calls Fetch.
+	runningBit uint64 = 1 << 62
+	// finishedBit is set when execute has decided the batch's results. No leave abandons it after.
+	finishedBit uint64 = 1 << 61
+	waiterCount        = finishedBit - 1
+)
+
+// errAbandoned is an abandoned batch's error, and no caller ever gets it: join refuses an
+// abandoned batch, and a batch is abandoned only once nobody waits on it.
+var errAbandoned = errors.New("fastloader: every caller waiting on the batch left")
+
+// join counts the caller as waiting on r and reports whether r can be its result. False means every
+// caller waiting on r's batch left first, so the caller must drop the leaf and fetch the key again.
+// A finished result is only checked, never counted.
+func (r *results[K, V]) join() bool {
+	hookAt(siteJoin)
+	select {
+	case <-r.done:
+		return r.waiters.Load()&abandonedBit == 0
+	default:
+		return r.waiters.Add(1)&abandonedBit == 0
+	}
+}
+
+// leave stops counting a caller whose ctx ended before done closed. The leave that takes the count
+// to 0 sets abandonedBit in the same CAS, so a join after it sees the bit, and cancels Fetch if it
+// is running.
+func (r *results[K, V]) leave() {
+	for {
+		old := r.waiters.Load()
+		if old&finishedBit != 0 {
+			return
+		}
+		next := old - 1
+		if next&waiterCount == 0 {
+			next |= abandonedBit
+		}
+		if r.waiters.CompareAndSwap(old, next) {
+			if next&abandonedBit != 0 && next&runningBit != 0 {
+				r.cancelFetch(errAbandoned)
+			}
+			return
+		}
+	}
+}
+
+func (r *results[K, V]) abandoned() bool { return r.waiters.Load()&abandonedBit != 0 }
 
 // batch collects claimed keys until it seals, then runs one Fetch for all of them.
 // Only the atomic operation whose new word passes word.Complete dispatches execute, so it runs once,
@@ -192,15 +252,25 @@ func (b *batch[K, V]) onTimer() {
 	}
 }
 
-// execute runs Fetch for the batch's keys under the request ctx.
+// execute calls Fetch once for the batch's live keys, under a ctx derived from the request's that
+// the batch's last leave cancels, then closes done.
 func (b *batch[K, V]) execute() {
-	defer close(b.done)
+	defer func() {
+		b.waiters.Or(finishedBit)
+		hookAt(siteCloseDone)
+		close(b.done)
+	}()
+	hookExecute(siteStart, b)
 	_, _, claimed := word.Unpack(b.state.Load())
 	n := int(claimed)
 	l := b.req.l
 	ctx := b.req.ctx
 	if err := ctx.Err(); err != nil {
 		b.err = err
+		return
+	}
+	if b.abandoned() {
+		b.err = errAbandoned
 		return
 	}
 	// Live slots hold distinct keys. A key's leaf changes only through Invalidate, which seals the
@@ -223,9 +293,24 @@ func (b *batch[K, V]) execute() {
 	if len(keys) == 0 {
 		return
 	}
+	fetchCtx, cancel := context.WithCancelCause(ctx)
+	b.cancelFetch = cancel
+	hookAt(siteRunningBit)
+	// A leave that abandoned the batch since the check above saw no runningBit, so it cancelled
+	// nothing, and Fetch is skipped here instead.
+	if b.waiters.Or(runningBit)&abandonedBit != 0 {
+		cancel(nil)
+		b.err = errAbandoned
+		return
+	}
 	before := keysChecksum(l.seed, keys)
-	vals, errs, panicErr := callFetch(l.fetch, ctx, keys)
+	vals, errs, panicErr := callFetch(l.fetch, fetchCtx, keys)
+	hookExecute(siteFinish, b)
+	abandoned := b.waiters.Or(finishedBit)&abandonedBit != 0
+	cancel(nil)
 	switch {
+	case abandoned:
+		b.err = errAbandoned
 	case panicErr != nil:
 		b.err = panicErr
 	case keysChecksum(l.seed, keys) != before:
@@ -280,7 +365,7 @@ func (b *results[K, V]) result(slot int) (V, error) {
 	return b.vals[i], nil
 }
 
-// wait blocks until the batch executed or ctx ends. ctx bounds only this caller's wait.
+// wait blocks until the batch executed or ctx ends. A caller whose ctx ends leaves the batch.
 func (b *results[K, V]) wait(ctx context.Context, slot int) (V, error) {
 	hookAt(siteWaitAll)
 	select {
@@ -289,6 +374,7 @@ func (b *results[K, V]) wait(ctx context.Context, slot int) (V, error) {
 		select {
 		case <-b.done:
 		case <-ctx.Done():
+			b.leave()
 			var zero V
 			return zero, ctx.Err()
 		}

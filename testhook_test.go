@@ -407,6 +407,63 @@ func TestForcedInterleavings(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("a caller that leaves after execute checked its batch, but before execute set runningBit, makes execute skip Fetch", func(t *testing.T) {
+		var rec recorder
+		l := New(Config[string, string]{Fetch: rec.fetch, Capacity: 1})
+		h := l.Begin(context.Background())
+		paused, resume := pauseOnce(t, siteRunningBit)
+		ctx, cancel := context.WithCancel(context.Background())
+		loadErr := make(chan error)
+		go func() {
+			_, err := h.Load(ctx, "k")
+			loadErr <- err
+		}()
+		<-paused
+		b := h.req.cur.Load()
+		cancel()
+		if err := <-loadErr; !errors.Is(err, context.Canceled) {
+			t.Fatalf("the leaving Load got %v, want context.Canceled", err)
+		}
+		close(resume)
+		<-b.done
+		if calls := rec.snapshot(); len(calls) != 0 {
+			t.Fatalf("fetch calls %+v for a batch nobody waited on", calls)
+		}
+		if got := mustLoad(t, h, "k"); got != "val:k" {
+			t.Fatalf("the next Load got %q", got)
+		}
+	})
+
+	t.Run("a caller that leaves after execute set finishedBit leaves the batch's result to the next Load", func(t *testing.T) {
+		var rec recorder
+		l := New(Config[string, string]{Fetch: rec.fetch, Capacity: 1})
+		h := l.Begin(context.Background())
+		paused, resume := pauseOnce(t, siteCloseDone)
+		ctx, cancel := context.WithCancel(context.Background())
+		loadErr := make(chan error)
+		go func() {
+			_, err := h.Load(ctx, "k")
+			loadErr <- err
+		}()
+		<-paused
+		b := h.req.cur.Load()
+		cancel()
+		if err := <-loadErr; !errors.Is(err, context.Canceled) {
+			t.Fatalf("the leaving Load got %v, want context.Canceled", err)
+		}
+		close(resume)
+		<-b.done
+		if b.abandoned() {
+			t.Fatal("a leave after finishedBit abandoned the batch")
+		}
+		if got := mustLoad(t, h, "k"); got != "val:k" {
+			t.Fatalf("the next Load got %q", got)
+		}
+		if n := len(rec.snapshot()); n != 1 {
+			t.Fatalf("%d fetch calls, want the next Load to reuse the first result", n)
+		}
+	})
 }
 
 func TestReplayTraces(t *testing.T) {
@@ -502,8 +559,9 @@ type specSetup struct {
 }
 
 type specCall struct {
-	Op   string   `json:"op"`
-	Keys []string `json:"keys"`
+	Op     string   `json:"op"`
+	Keys   []string `json:"keys"`
+	Leaves bool     `json:"leaves"`
 }
 
 type specStep struct {
@@ -535,16 +593,21 @@ type specCell struct {
 }
 
 type specBatch struct {
-	Installed bool              `json:"installed"`
-	Sealed    bool              `json:"sealed"`
-	Written   int               `json:"written"`
-	Claimed   int               `json:"claimed"`
-	Keys      map[string]string `json:"keys"`
-	Dead      []int             `json:"dead"`
-	Fired     bool              `json:"fired"`
-	Done      bool              `json:"done"`
-	Prime     bool              `json:"prime"`
-	Marker    bool              `json:"marker"`
+	Installed  bool              `json:"installed"`
+	Sealed     bool              `json:"sealed"`
+	Written    int               `json:"written"`
+	Claimed    int               `json:"claimed"`
+	Keys       map[string]string `json:"keys"`
+	Dead       []int             `json:"dead"`
+	Fired      bool              `json:"fired"`
+	Done       bool              `json:"done"`
+	Prime      bool              `json:"prime"`
+	Marker     bool              `json:"marker"`
+	Dispatches int               `json:"dispatches"`
+	Waiters    int               `json:"waiters"`
+	Abandoned  bool              `json:"abandoned"`
+	Started    bool              `json:"started"`
+	Cancelled  bool              `json:"cancelled"`
 }
 
 type specFetch struct {
@@ -555,6 +618,7 @@ var specLabelAtSite = map[hookSite]string{
 	siteFind: "Find", siteClaim: "Claim", siteRollover: "Rollover", siteLeafCAS: "LeafCAS",
 	siteChildCAS: "ChildCAS", siteDeadSlot: "DeadSlot", siteCommit: "Commit",
 	siteWaitAll: "WaitAll", sitePrimeDrop: "PrimeDrop", siteSeal: "Seal", siteInvalidate: "Invalidate",
+	siteJoin: "Join",
 }
 
 const (
@@ -568,6 +632,8 @@ type actor struct {
 	resume   chan struct{}
 	finished chan struct{}
 	results  []string
+	ctx      context.Context
+	cancel   context.CancelFunc
 }
 
 type arrival struct {
@@ -590,6 +656,16 @@ type replay struct {
 	batchOf map[*results[string, string]]*batch[string, string]
 	markers map[int]*leaf[string, string]
 	nodes   map[int]*node[string, string]
+	async   bool
+	execs   chan execArrival
+	parked  map[*batch[string, string]]execArrival
+	fetchOf map[int]int
+}
+
+type execArrival struct {
+	b      *batch[string, string]
+	site   hookSite
+	resume chan struct{}
 }
 
 func newReplay(t *testing.T, tr *specTrace) *replay {
@@ -599,6 +675,11 @@ func newReplay(t *testing.T, tr *specTrace) *replay {
 		batchOf: map[*results[string, string]]*batch[string, string]{},
 		markers: map[int]*leaf[string, string]{},
 		nodes:   map[int]*node[string, string]{},
+		execs:   make(chan execArrival), parked: map[*batch[string, string]]execArrival{},
+		fetchOf: map[int]int{},
+	}
+	for _, call := range tr.Init.Setup.Calls {
+		r.async = r.async || call.Leaves
 	}
 	r.l = New(Config[string, string]{Fetch: r.rec.fetch, Wait: time.Hour, Capacity: tr.Init.Setup.Capacity})
 	r.h = r.l.Begin(context.Background())
@@ -613,10 +694,22 @@ func newReplay(t *testing.T, tr *specTrace) *replay {
 		stop := func() { r.pause(label) }
 		hooks[site].Store(&stop)
 	}
+	if r.async {
+		stopExecute := func(site hookSite, b any) {
+			if r.free.Load() {
+				return
+			}
+			resume := make(chan struct{})
+			r.execs <- execArrival{b.(*batch[string, string]), site, resume}
+			<-resume
+		}
+		executeHook.Store(&stopExecute)
+	}
 	t.Cleanup(func() {
 		spareSpinOverride.Store(nil)
 		hashOverride.Store(nil)
 		timerHook.Store(nil)
+		executeHook.Store(nil)
 		for site := range specLabelAtSite {
 			hooks[site].Store(nil)
 		}
@@ -648,6 +741,7 @@ func (r *replay) await(a *actor, what string) string {
 
 func (r *replay) start(name string) *actor {
 	a := &actor{name: name, resume: make(chan struct{}), finished: make(chan struct{})}
+	a.ctx, a.cancel = context.WithCancel(context.Background())
 	r.actors[name] = a
 	r.running = a
 	call := r.tr.Init.Setup.Calls[name]
@@ -656,10 +750,10 @@ func (r *replay) start(name string) *actor {
 		var got []string
 		switch call.Op {
 		case "load":
-			v, err := r.h.Load(context.Background(), call.Keys[0])
+			v, err := r.h.Load(a.ctx, call.Keys[0])
 			got = []string{outcome(v, err)}
 		case "loadall":
-			vals, errs := r.h.LoadAll(context.Background(), call.Keys)
+			vals, errs := r.h.LoadAll(a.ctx, call.Keys)
 			for i, v := range vals {
 				var err error
 				if errs != nil {
@@ -696,18 +790,7 @@ func (r *replay) run() {
 			site = stopCallReturned
 		}
 		if step.Proc == "timer" {
-			for x := range step.State.Batches {
-				if x < len(prev.Batches) && prev.Batches[x].Fired || !step.State.Batches[x].Fired {
-					continue
-				}
-				gb := r.batchOf[r.batches[x+1]]
-				fire, ok := r.timers[gb]
-				if gb == nil || !ok {
-					r.t.Fatalf("%s: the spec fires batch %d's timer, which Go never armed", what, x+1)
-				}
-				delete(r.timers, gb)
-				fire()
-			}
+			r.backgroundStep(prev, &step.State, what)
 		} else {
 			a := r.actors[step.Proc]
 			if a == nil {
@@ -715,6 +798,9 @@ func (r *replay) run() {
 			}
 			if a.at != site {
 				r.t.Fatalf("%s: the spec starts this step at %s, but Go's %s is stopped at %s", what, site, a.name, a.at)
+			}
+			if got, had := step.State.Results[a.name], prev.Results[a.name]; len(got) > len(had) && got[len(got)-1] == specCtxErr {
+				a.cancel()
 			}
 			r.running = a
 			a.resume <- struct{}{}
@@ -754,6 +840,10 @@ func (r *replay) run() {
 	r.l.wait = time.Millisecond
 	timerHook.Store(nil)
 	r.free.Store(true)
+	for _, ea := range r.parked {
+		close(ea.resume)
+	}
+	clear(r.parked)
 	for _, fire := range r.timers {
 		fire()
 	}
@@ -763,12 +853,102 @@ func (r *replay) run() {
 		}
 	}
 	for _, a := range r.actors {
-		select {
-		case <-a.finished:
-		case <-time.After(5 * time.Second):
-			r.t.Fatalf("%s never finished after the trace ended", a.name)
+		for running := true; running; {
+			select {
+			case <-a.finished:
+				running = false
+			case ea := <-r.execs:
+				close(ea.resume)
+			case <-time.After(5 * time.Second):
+				r.t.Fatalf("%s never finished after the trace ended", a.name)
+			}
 		}
 	}
+}
+
+// specCtxErr is what Loader.tla records for a caller whose ctx ended while it waited.
+const specCtxErr = "error: context canceled"
+
+// backgroundStep runs a step of the spec's timer process: a timer fires, or a batch's execute
+// starts or finishes.
+func (r *replay) backgroundStep(prev, st *specState, what string) {
+	for x, sb := range st.Batches {
+		var was specBatch
+		if x < len(prev.Batches) {
+			was = prev.Batches[x]
+		}
+		gr := r.batches[x+1]
+		gb := r.batchOf[gr]
+		switch {
+		case sb.Fired && !was.Fired:
+			fire, ok := r.timers[gb]
+			if gb == nil || !ok {
+				r.t.Fatalf("%s: the spec fires batch %d's timer, which Go never armed", what, x+1)
+			}
+			delete(r.timers, gb)
+			if !r.async {
+				fire()
+				continue
+			}
+			// onTimer runs execute when its seal dispatches, and execute stops at siteStart.
+			fired := make(chan struct{})
+			go func() {
+				fire()
+				close(fired)
+			}()
+			if sb.Dispatches > was.Dispatches {
+				r.waitParked(gb, siteStart, what)
+				continue
+			}
+			select {
+			case <-fired:
+			case <-time.After(5 * time.Second):
+				r.t.Fatalf("%s: batch %d's timer never returned", what, x+1)
+			}
+		case sb.Started && !was.Started:
+			r.resumeExecute(gb, siteStart, what)
+			r.waitParked(gb, siteFinish, what)
+			r.fetchOf[x+1] = len(st.FetchLog) - 1
+		case sb.Done && !was.Done && was.Started:
+			r.resumeExecute(gb, siteFinish, what)
+		case sb.Done && !was.Done && gb != nil:
+			r.resumeExecute(gb, siteStart, what)
+		}
+	}
+}
+
+// waitParked returns once gb's execute goroutine is stopped at site.
+func (r *replay) waitParked(gb *batch[string, string], site hookSite, what string) {
+	deadline := time.After(5 * time.Second)
+	for {
+		if ea, ok := r.parked[gb]; ok {
+			if ea.site != site {
+				r.t.Fatalf("%s: a batch's execute is stopped at %s, the spec's step needs it at %s",
+					what, siteName(ea.site), siteName(site))
+			}
+			return
+		}
+		select {
+		case ea := <-r.execs:
+			r.parked[ea.b] = ea
+		case <-deadline:
+			r.t.Fatalf("%s: a batch's execute never reached %s", what, siteName(site))
+		}
+	}
+}
+
+func (r *replay) resumeExecute(gb *batch[string, string], site hookSite, what string) {
+	r.waitParked(gb, site, what)
+	ea := r.parked[gb]
+	delete(r.parked, gb)
+	close(ea.resume)
+}
+
+func siteName(site hookSite) string {
+	if site == siteStart {
+		return "the start of execute"
+	}
+	return "the return of Fetch"
 }
 
 func (r *replay) compare(st *specState) error {
@@ -859,8 +1039,20 @@ func (r *replay) compare(st *specState) error {
 		if !slices.Equal(dead, sb.Dead) {
 			return fmt.Errorf("batch %d dead slots are %v, spec %v", x+1, dead, sb.Dead)
 		}
+		ww := gr.waiters.Load()
+		count, abandoned, running := int(ww&waiterCount), ww&abandonedBit != 0, ww&runningBit != 0
+		if count != sb.Waiters || abandoned != sb.Abandoned || running != sb.Started {
+			return fmt.Errorf("batch %d waiters word counts %d, abandoned %v, running %v; spec %d, %v, %v",
+				x+1, count, abandoned, running, sb.Waiters, sb.Abandoned, sb.Started)
+		}
 	}
 	calls := r.rec.snapshot()
+	for id, call := range r.fetchOf {
+		cancelled := context.Cause(calls[call].ctx) == errAbandoned
+		if want := st.Batches[id-1].Cancelled; cancelled != want {
+			return fmt.Errorf("batch %d Fetch ctx cancelled by a leave %v, spec %v", id, cancelled, want)
+		}
+	}
 	if len(calls) != len(st.FetchLog) {
 		return fmt.Errorf("Go made %d Fetch calls, spec %d", len(calls), len(st.FetchLog))
 	}

@@ -8,6 +8,19 @@ import (
 // loaderFixes are Loader.tla's boolean CONSTANTS, each TRUE in the design. A backtest turns one off.
 var loaderFixes = []string{
 	"ChildByCAS", "DeadSlots", "SealsOpenBatch", "SeenMarkerOnly", "MarkerKeepsKey", "ReplacesLeaf",
+	"DropsAbandoned", "LeavesEveryRef",
+}
+
+// at returns cfg with Capacity set to capacity.
+func (cfg config) at(capacity int) config {
+	constants := slices.Clone(cfg.constants)
+	for i := range constants {
+		if constants[i].name == "Capacity" {
+			constants[i].value = strconv.Itoa(capacity)
+		}
+	}
+	cfg.constants = constants
+	return cfg
 }
 
 // loaderSetup runs scenario at capacity with every fix on except those named in off.
@@ -99,4 +112,35 @@ var loaderConfigs = []config{
 		"Witness: a Load must get the result of a leaf an Invalidate swapped out while it waited."),
 	witness("WalkPastMarker", "invalidatepath", "NoWalkPastMarker",
 		"Witness: a walk for k2 must pass k1's marker to reach the node below it."),
+
+	holds("Abandon", "abandon", []string{"ChildCAS", "PrimeDrop"},
+		"Two Loads of k1, one whose ctx can end, while their Fetch calls take time."),
+	holds("AbandonLoadAll", "abandonloadall", []string{"PrimeDrop"},
+		"A LoadAll of k1 and k2 whose ctx can end, at Capacity 1 so its keys wait on two batches, beside a Load of k2.").at(1),
+	holds("AbandonPrime", "abandonprime", []string{"ChildCAS", "DeadSlot"},
+		"A Load of k1 whose ctx can end, a Prime of k1 after it returns, and a Load of k1 after the Prime returns."),
+	holds("AbandonInvalidate", "abandoninvalidate", []string{"ChildCAS", "PrimeDrop"},
+		"A Load of k1 whose ctx can end, a Load of k1, and an Invalidate of k1, while their Fetch calls take time."),
+	witness("Abandons", "abandon", "NoAbandon",
+		"Witness: every caller waiting on a batch must leave, so the last leave abandons it."),
+	witness("CancelsRunningFetch", "abandon", "NoCancelledFetch",
+		"Witness: the last caller must leave while the batch's Fetch runs, and cancel it."),
+	witness("SkipsUnwaitedFetch", "abandon", "NoSkippedFetch",
+		"Witness: a batch must be abandoned before execute starts, which then skips Fetch."),
+	witness("JoinMeetsAbandoned", "abandon", "NoJoinOnAbandoned",
+		"Witness: a Load must find a leaf whose batch was abandoned, drop it and start over."),
+	witness("OthersKeepFetch", "abandon", "NoLeaveBesideOthers",
+		"Witness: a caller must leave a batch another caller still waits on, which keeps the batch."),
+	witness("RefetchesAbandoned", "abandon", "NeverRefetched",
+		"Witness: an abandoned batch must send its key to Fetch a second time, with no Invalidate."),
+	witness("LoadAllLeavesEach", "abandonloadall", "LeavesOneBatch",
+		"Witness: a LoadAll whose ctx ended must leave both batches its keys wait on.").at(1),
+	witness("PrimeReplacesAbandoned", "abandonprime", "NoPrimeOverAbandoned",
+		"Witness: a Prime must find k1's abandoned leaf and store its value in place of it."),
+	witness("DropLosesToInvalidate", "abandoninvalidate", "NoDropLost",
+		"Witness: a Load dropping an abandoned leaf must lose its CAS to an Invalidate of the same leaf."),
+	backtest("BacktestCachesAbandoned", "abandon", "DropsAbandoned", "ResultIsOwnKey",
+		"A Load that keeps an abandoned batch's result must get the error of a Fetch the other callers gave up on."),
+	backtest("BacktestLoadAllSkipsLeaves", "abandonloadall", "LeavesEveryRef", "UnwaitedIsAbandoned",
+		"A LoadAll that returns at its first left batch must leave its other batch counted, so its Fetch runs for nobody.").at(1),
 }

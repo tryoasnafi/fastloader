@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/tryoasnafi/fastloader"
 )
@@ -45,6 +46,39 @@ func Example() {
 	// Output:
 	// fetch [1 2 3 4 5]
 	// [user 1 user 2 user 3 user 4 user 5 user 1] <nil>
+}
+
+func ExampleHandle_Load_cancel() {
+	started := make(chan struct{})
+	stopped := make(chan error, 1)
+	var calls atomic.Int32
+	users := fastloader.New(fastloader.Config[int, string]{Fetch: func(ctx context.Context, ids []int) ([]string, []error) {
+		if calls.Add(1) > 1 {
+			return fetchNames(ctx, ids)
+		}
+		fmt.Println("fetch", ids)
+		close(started)
+		<-ctx.Done()
+		stopped <- ctx.Err()
+		return nil, []error{ctx.Err()}
+	}})
+
+	h := users.Begin(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-started
+		cancel()
+	}()
+	_, err := h.Load(ctx, 1)
+	fmt.Println("load:", err)
+	fmt.Println("fetch stopped:", <-stopped)
+	fmt.Println(h.Load(context.Background(), 1))
+	// Output:
+	// fetch [1]
+	// load: context canceled
+	// fetch stopped: context canceled
+	// fetch [1]
+	// user 1 <nil>
 }
 
 func ExampleHandle_LoadAll() {

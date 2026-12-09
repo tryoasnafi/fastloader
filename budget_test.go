@@ -77,7 +77,7 @@ func TestAllocationBudget(t *testing.T) {
 		}
 	})
 
-	t.Run("execute allocates the keys it hands Fetch: 1, and 1 more to map slots to results when a slot is dead", func(t *testing.T) {
+	t.Run("execute allocates the keys it hands Fetch and the ctx a last leave cancels: 3, and 1 more to map slots to results when a slot is dead", func(t *testing.T) {
 		vals := []string{"a", "b", "c"}
 		l := New(Config[string, string]{Wait: time.Hour, Capacity: 3, Fetch: func(_ context.Context, keys []string) ([]string, []error) {
 			return vals[:len(keys)], nil
@@ -86,7 +86,7 @@ func TestAllocationBudget(t *testing.T) {
 		for _, tc := range []struct {
 			dead bool
 			want float64
-		}{{false, 1}, {true, 2}} {
+		}{{false, 3}, {true, 4}} {
 			batches := make([]*batch[string, string], runs+1)
 			for i := range batches {
 				req := l.Begin(ctx).req

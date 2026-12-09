@@ -77,7 +77,30 @@ The trie replaced a fixed open-addressing table that `Begin` sized up front. Tha
 - `internal/normalize` checks the lengths of `vals` and `errs`. Any combination that could give a key another key's value fails the whole batch with `ErrFetchContract`.
 - A panic becomes a `*PanicError` for every key of the batch.
 
-Waiters block on the batch's `done` channel, which `execute` closes after writing every result.
+Waiters block on the batch's `done` channel, which `execute` closes after writing every result, or on their own ctx, as the next section describes.
+
+## Callers that leave
+
+A Load waits for its batch or for its own ctx, whichever ends first. When the ctx ends, the Load returns `ctx.Err()` at once and the batch carries on for the callers still waiting. Only the last caller to leave stops the Fetch, since a Fetch nobody waits for is load on the database and nothing else.
+
+A batch's results hold a waiters word next to `done`:
+
+```text
+bit 63       abandoned: the count fell to 0 before Fetch returned
+bit 62       running: Fetch has its ctx and may be running
+bit 61       finished: Fetch returned, or execute skipped it
+bits 60..0   callers waiting
+```
+
+A caller joins when it claims a slot or finds the key's leaf. Joining adds 1 to the count, or, on a batch whose `done` is closed, only reads the abandoned bit. A claimer joins before it commits, and a batch cannot dispatch before its claimers count. A caller whose ctx ends leaves with one CAS that subtracts 1. The leave that takes the count to 0 sets the abandoned bit in that CAS, and if the running bit is set it cancels Fetch's ctx with a cause the Loader never returns. A leave on a finished batch changes nothing. A LoadAll whose ctx ends leaves every batch it still waits on, not just the first.
+
+`execute` checks the abandoned bit before it builds Fetch's ctx and skips Fetch if it is set. Otherwise it derives the ctx from the request's with `context.WithCancelCause`, stores the cancel func, and sets the running bit with an OR that returns the old word. A leave between the check and the OR saw no running bit and cancelled nothing. The OR's abandoned bit then makes `execute` skip Fetch instead. After Fetch returns, the OR that sets the finished bit reads the abandoned bit once more, and an abandoned batch drops whatever Fetch returned.
+
+No caller may get an abandoned batch's result, because it is the error of a ctx that was never theirs. A Load or Prime that meets an abandoned batch's leaf swaps a marker in for it, as Invalidate does, and starts the key over. The next Load fetches the key again. A Load that stays keeps its batch alive, since the count never reaches 0 while it waits, and other callers leaving cannot fail it.
+
+The request's ctx is different, because it belongs to every caller. Once it ends, a Load of a key the request does not yet hold fails with its error, and a batch that starts after it ended caches that error.
+
+Fetch's ctx costs 2 allocations per Fetch call, the `cancelCtx` and its cancel func.
 
 ## Memory layout
 
@@ -88,9 +111,11 @@ Fields written on the hot path sit between cache-line pads, 128 bytes on amd64, 
 | Part | Check |
 |---|---|
 | Batch word protocol, rollover, spare | `spec/tla/batch/Batch.tla`, 13 configs |
-| Trie, batches, LoadAll, Prime, Invalidate | `spec/tla/loader/Loader.tla`, 29 configs, and `TestReplayTraces` runs 175 of its behaviours through the Go code |
+| Trie, batches, LoadAll, Prime, Invalidate, callers that leave | `spec/tla/loader/Loader.tla`, 44 configs, and `TestReplayTraces` runs 264 of its behaviours through the Go code |
 | A leaf CAS lost after its load saw the cell empty or the marker find saw, inside one spec step | `TestForcedInterleavings` |
 | A chunk CAS lost to another claimer, past the 8 inline slots the spec stays within | `TestForcedInterleavings` |
+| A leave between `execute`'s abandoned check and its running bit, or between its finished bit and its close of `done`, each one spec step | `TestForcedInterleavings` |
+| A cancelled Fetch, a skipped one, and a caller that stays | `TestAbandon` |
 | Word bit arithmetic | `spec/lean/Fastloader/Word.lean` and `TestWord` |
 | Result normalization | `spec/lean/Fastloader/Normalize.lean` and `TestResults` |
 | Allocation counts | `TestAllocationBudget` |

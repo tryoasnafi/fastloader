@@ -27,6 +27,7 @@ func tagOf(ctx context.Context) string {
 type fetchCall struct {
 	request string
 	keys    []string
+	ctx     context.Context
 }
 
 type recorder struct {
@@ -36,7 +37,7 @@ type recorder struct {
 
 func (r *recorder) fetch(ctx context.Context, keys []string) ([]string, []error) {
 	r.mu.Lock()
-	r.calls = append(r.calls, fetchCall{request: tagOf(ctx), keys: slices.Clone(keys)})
+	r.calls = append(r.calls, fetchCall{request: tagOf(ctx), keys: slices.Clone(keys), ctx: ctx})
 	r.mu.Unlock()
 	vals := make([]string, len(keys))
 	for i, k := range keys {
@@ -562,5 +563,134 @@ func TestInvalidate(t *testing.T) {
 		if got := mustLoad(t, h, "k"); got != "written" || len(rec.snapshot()) != 1 {
 			t.Fatalf("Load got %q with %d fetches", got, len(rec.snapshot()))
 		}
+	})
+}
+
+func TestAbandon(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("a Fetch whose only waiter left is cancelled, and the next Load of its key fetches it again", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			fetchStarted := make(chan struct{})
+			var fetchErr error
+			calls := 0
+			l := New(Config[string, string]{Fetch: func(fetchCtx context.Context, keys []string) ([]string, []error) {
+				calls++
+				if calls == 1 {
+					close(fetchStarted)
+					<-fetchCtx.Done()
+					fetchErr = fetchCtx.Err()
+					return nil, []error{fetchErr}
+				}
+				return []string{"val:" + keys[0]}, nil
+			}})
+			h := l.Begin(ctx)
+			loadCtx, cancel := context.WithCancel(ctx)
+			go func() {
+				<-fetchStarted
+				cancel()
+			}()
+			if _, err := h.Load(loadCtx, "k"); !errors.Is(err, context.Canceled) {
+				t.Fatalf("Load whose ctx ended: %v", err)
+			}
+			synctest.Wait()
+			if got := mustLoad(t, h, "k"); got != "val:k" || calls != 2 || !errors.Is(fetchErr, context.Canceled) {
+				t.Fatalf("next Load got %q after %d fetches, the first saw %v", got, calls, fetchErr)
+			}
+		})
+	})
+
+	t.Run("a Fetch keeps running for the callers still waiting when one leaves", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			release := make(chan struct{})
+			var fetchErr error
+			l := New(Config[string, string]{Fetch: func(fetchCtx context.Context, keys []string) ([]string, []error) {
+				<-release
+				fetchErr = fetchCtx.Err()
+				return []string{"val:" + keys[0]}, nil
+			}})
+			h := l.Begin(ctx)
+			leaving, cancel := context.WithCancel(ctx)
+			left := make(chan error)
+			go func() {
+				_, err := h.Load(leaving, "k")
+				left <- err
+			}()
+			stayed := make(chan string)
+			go func() { stayed <- mustLoad(t, h, "k") }()
+			synctest.Wait()
+			cancel()
+			if err := <-left; !errors.Is(err, context.Canceled) {
+				t.Fatalf("leaving Load: %v", err)
+			}
+			close(release)
+			if got := <-stayed; got != "val:k" || fetchErr != nil {
+				t.Fatalf("staying Load got %q, Fetch saw %v", got, fetchErr)
+			}
+		})
+	})
+
+	t.Run("a Load whose ctx ended before its batch dispatched skips Fetch", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var rec recorder
+			l := New(Config[string, string]{Fetch: rec.fetch})
+			h := l.Begin(ctx)
+			gone, cancel := context.WithCancel(ctx)
+			cancel()
+			if _, err := h.Load(gone, "k"); !errors.Is(err, context.Canceled) {
+				t.Fatalf("Load with an ended ctx: %v", err)
+			}
+			time.Sleep(time.Second)
+			synctest.Wait()
+			if n := len(rec.snapshot()); n != 0 {
+				t.Fatalf("%d Fetch calls for a batch nobody waited on", n)
+			}
+		})
+	})
+
+	t.Run("a Prime after an abandoned Load stores its value", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var rec recorder
+			l := New(Config[string, string]{Fetch: rec.fetch})
+			h := l.Begin(ctx)
+			gone, cancel := context.WithCancel(ctx)
+			cancel()
+			if _, err := h.Load(gone, "k"); !errors.Is(err, context.Canceled) {
+				t.Fatalf("Load with an ended ctx: %v", err)
+			}
+			h.Prime("k", "primed")
+			if got := mustLoad(t, h, "k"); got != "primed" || len(rec.snapshot()) != 0 {
+				t.Fatalf("Load after Prime got %q with %d fetches", got, len(rec.snapshot()))
+			}
+		})
+	})
+
+	t.Run("a LoadAll whose ctx ended leaves every batch, so each of their Fetch calls is skipped or cancelled", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var completed atomic.Int32
+			l := New(Config[string, string]{Capacity: 1, Fetch: func(fetchCtx context.Context, keys []string) ([]string, []error) {
+				select {
+				case <-fetchCtx.Done():
+					return nil, []error{fetchCtx.Err()}
+				case <-time.After(time.Hour):
+					completed.Add(1)
+					return []string{"val:" + keys[0]}, nil
+				}
+			}})
+			h := l.Begin(ctx)
+			gone, cancel := context.WithCancel(ctx)
+			cancel()
+			_, errs := h.LoadAll(gone, []string{"a", "b", "c"})
+			for i, err := range errs {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("key %d: %v", i, err)
+				}
+			}
+			time.Sleep(2 * time.Hour)
+			synctest.Wait()
+			if n := completed.Load(); n != 0 {
+				t.Fatalf("%d Fetch calls ran to the end for batches nobody waited on", n)
+			}
+		})
 	})
 }

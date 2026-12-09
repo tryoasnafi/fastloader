@@ -43,13 +43,14 @@ Each guarantee names the test, proof or model-checked property that fails if the
 
 | Guarantee | Verified by |
 |---|---|
+| A Load returns its context's error as soon as that context ends, and the batch carries on for the callers still waiting. When the last of them leaves, the Loader cancels the batch's Fetch, or skips it if it has not started, and the next Load of those keys fetches them again. No caller receives the error of a Fetch that others left. | `TestAbandon`, `TestForcedInterleavings`, and `ResultIsOwnKey`, `AbandonedIsUnwaited`, `UnwaitedIsAbandoned` and `RunningAbandonedIsCancelled` in [spec/tla/loader](spec/tla/loader) |
+| Fetch runs under a context derived from the request's. Once the request's context ends, a Load of a key the request does not yet hold fails with its error. | `TestBegin` |
 | Loads within the Wait window share one Fetch call. A batch that reaches `Capacity` keys dispatches without waiting for its timer. | `TestBatching` |
-| Within a request, Fetch receives each key at most once, and once more after each `Invalidate` of that key. No single Fetch call receives a key twice. | `TestTrie`, `TestForcedInterleavings`, and `FetchedOnce` and `OncePerCall` in [spec/tla/loader](spec/tla/loader) |
+| Within a request, Fetch receives each key at most once, and once more after each `Invalidate` of that key or after every caller waiting on its batch left. No single Fetch call receives a key twice. | `TestTrie`, `TestForcedInterleavings`, and `FetchedOnce` and `OncePerCall` in [spec/tla/loader](spec/tla/loader) |
 | A Load that starts after `Invalidate` returns receives a value fetched after the Invalidate began, or the value of a later Prime. | `TestInvalidate`, and `FreshAfterInvalidate` in [spec/tla/loader](spec/tla/loader) |
 | A Fetch that returns the wrong number of results, or that sorts or overwrites its keys, fails the entire batch with `ErrFetchContract`. No key receives another key's value. | `TestFetchResults`, and a Lean proof over every combination of result lengths |
 | A Fetch that panics fails its batch with `*PanicError`. The error message contains only the panic value, so a handler that returns `err.Error()` to a client does not expose the stack trace. | `TestFetchResults` |
 | Requests never share cached values. One Loader serves all requests, and each `Begin` creates its own trie and batches. | `TestBegin` |
-| Fetch runs under the request's context, and the Loader skips it once that context ends. The context passed to a Load bounds only that caller's wait. | `TestBegin`, `TestBatching` |
 | A Load of a key whose batch has completed acquires no lock and performs no allocation. The library contains no mutex. Batches and the deduplicating trie use atomic operations only, as [DESIGN.md](DESIGN.md) describes. | `TestAllocationBudget` |
 | Keys may be of any comparable type, including structs such as `{User, Relation, Object}`. | [examples/authz](examples/authz) |
 
@@ -89,7 +90,7 @@ func authorName(ctx context.Context, authorID int) (string, error) {
 }
 ```
 
-`Begin` starts a request, and every Fetch issued for it runs under the request's context. After that context ends, a Load of a key the request does not yet hold fails with the context's error, while keys already loaded or primed retain their values. A handler reached without the middleware receives the zero Handle, whose Loads return `ErrZeroHandle`.
+`Begin` starts a request, and every Fetch issued for it runs under a context derived from the request's. After that context ends, a Load of a key the request does not yet hold fails with the context's error, while keys already loaded or primed retain their values. Pass each resolver's own context to Load: if it ends first, that Load returns its error and the other callers carry on. A handler reached without the middleware receives the zero Handle, whose Loads return `ErrZeroHandle`.
 
 A Load blocks until its batch's Fetch returns, and a batch remains open for up to `Wait` to collect further keys. Consecutive Loads issued by one goroutine therefore never share a batch. Twenty Loads in a loop produce twenty Fetch calls, each delayed by up to 1 ms. Load a list with `LoadAll`, or with one goroutine per element, as gqlgen does for list fields:
 
@@ -104,7 +105,7 @@ authors, errs := h.LoadAll(ctx, authorIDs)
 | `New(cfg)` | Constructs a Loader over a positional Fetch, which returns one value per key in key order. |
 | `NewMapped(cfg, fetch)` | Constructs a Loader over a Fetch that returns a map from key to value, for queries whose row order does not follow the keys. A key absent from the map receives `ErrNotFound`. |
 | `Loader.Begin(ctx)` | Starts a request and returns its Handle. Deduplication is per Handle, so the application calls `Begin` once per request. |
-| `Handle.Load(ctx, key)` | Resolves one key. `ctx` bounds only this caller's wait, and Fetch runs under the request's context. |
+| `Handle.Load(ctx, key)` | Resolves one key. If `ctx` ends first, returns `ctx.Err()`; the batch's Fetch stops only once every caller waiting on it has left. |
 | `Handle.LoadAll(ctx, keys)` | Claims a slot for every key the request does not yet hold before it waits on any, so the keys join the open batch and, beyond Capacity, the batches that follow it. |
 | `Handle.Prime(key, val)` | Stores a value the request already holds, such as a row from a list query, so that a later Load performs no Fetch. A key the request already holds keeps its existing result. |
 | `Handle.Invalidate(key)` | Causes the next Load of the key to fetch it again, after the request writes the key's row or to retry a key whose Load failed. Loads already waiting keep their result. |
@@ -163,7 +164,7 @@ if errors.Is(err, errTimeout) {
 
 | Field | Default | Description |
 |---|---|---|
-| `Fetch` | required | Resolves a batch of unique keys. `errs` may be nil, a single error for the whole batch, or one error per key. Fetch must not modify `keys` and must return newly allocated slices. A Fetch that modifies `keys` fails its batch with `ErrFetchContract`. |
+| `Fetch` | required | Resolves a batch of unique keys. Its context derives from the request's and ends once every caller waiting on the batch has left. `errs` may be nil, a single error for the whole batch, or one error per key. Fetch must not modify `keys` and must return newly allocated slices. A Fetch that modifies `keys` fails its batch with `ErrFetchContract`. |
 | `Wait` | 1 ms | The time a batch remains open after its first Load. A negative value dispatches every Load immediately. |
 | `Capacity` | 64 | The maximum number of keys per batch, and therefore per Fetch call, up to 65,536. Set it below the backend's per-call limit. A batch allocates slots only as keys claim them, so a large Capacity adds little cost to a batch that remains small. |
 
@@ -224,7 +225,7 @@ The cache lasts one request. Cache values that must outlive a request inside Fet
 | Each later batch, with the spare that replaces it and its timer | 4 |
 | The first 8 keys of a batch | 0, as their slots are inline in the batch |
 | Each chunk of slots beyond the first 8, holding 8, 16, 32 and so on | 2 |
-| A batch's execute, for the keys it passes to Fetch | 1 |
+| A Fetch call: the keys it receives, and its context with the function that cancels it | 3 |
 | A new key that lands in an empty trie cell | 0 |
 | A new key that lands on a cell held by another key, with no node below it yet | 1, a 256-byte node |
 
@@ -235,8 +236,8 @@ A Load that loses the race to publish a key to another Load or Prime of the same
 CI runs every check below on each push to main and each pull request. The model checks cover the design at small sizes, and the trace replay ties that design to the Go implementation.
 
 - [spec/tla/batch](spec/tla/batch) model checks the packed batch word with TLC, the TLA+ model checker. It covers claim, commit, timer seal, capacity seal and rollover with up to 4 claimers.
-- [spec/tla/loader](spec/tla/loader) model checks one request with up to 4 callers and 3 keys. It covers the trie, batches, LoadAll, Prime, Invalidate and their callers.
-- `TestReplayTraces` runs 175 behaviours exported from `Loader.tla` through the Go code, one spec step at a time, and compares the Loader with the spec state after every step.
+- [spec/tla/loader](spec/tla/loader) model checks one request with up to 4 callers and 3 keys. It covers the trie, batches, LoadAll, Prime, Invalidate, and callers that leave when their context ends.
+- `TestReplayTraces` runs 264 behaviours exported from `Loader.tla` through the Go code, one spec step at a time, and compares the Loader with the spec state after every step.
 - [spec/lean](spec/lean) proves the batch word packing and Fetch result normalization in Lean 4.
 
 The checks run locally as follows:

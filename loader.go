@@ -12,6 +12,11 @@
 // example shows. A goroutine that loads keys one after another waits for each Fetch, so
 // load a list from one goroutine with [Handle.LoadAll].
 //
+// A Load waits for its batch or for its own ctx. When the ctx ends first, the Load returns the
+// ctx's error at once and the batch carries on for the callers still waiting. When the last of
+// them leaves, the Loader cancels the batch's Fetch, or skips it if it has not started, and the
+// next Load of its keys fetches them again. No caller gets the error of a Fetch the others left.
+//
 // # New or NewMapped
 //
 // [New] takes a Fetch that returns one value per key, in key order. A key with no value keeps its
@@ -86,6 +91,8 @@ const _ = uint64(word.MaxCapacity - capacityLimit)
 // an entity that needs its own Wait or Capacity needs its own Loader.
 type Config[K comparable, V any] struct {
 	// Fetch resolves unique keys and returns results in key order.
+	// ctx derives from the Begin ctx, and the Loader cancels it once every caller waiting on the
+	// batch has left. Pass it to the query, and the query stops when nobody wants its rows.
 	// len(vals) must equal len(keys), unless every key has an error, so a key with no value keeps
 	// its slot with a zero value and its own error.
 	// errs may be nil, one error for the whole batch, or one per key.
@@ -187,10 +194,10 @@ func newLoader[K comparable, V any](cfg Config[K, V]) *Loader[K, V] {
 	}
 }
 
-// Begin starts a request. Every Fetch for it runs under requestCtx. Once requestCtx ends, a Load of
-// a key the request does not have yet fails with requestCtx's error, and keys it already holds keep
-// their values. Each Begin dedups on its own, so call it once per request and pass the Handle down,
-// usually in a context value.
+// Begin starts a request. Every Fetch for it runs under a ctx derived from requestCtx. Once
+// requestCtx ends, a Load of a key the request does not have yet fails with requestCtx's error,
+// and keys it already holds keep their values. Each Begin dedups on its own, so call it once per
+// request and pass the Handle down, usually in a context value.
 func (l *Loader[K, V]) Begin(requestCtx context.Context) Handle[K, V] {
 	return Handle[K, V]{req: &requestState[K, V]{l: l, ctx: requestCtx}}
 }

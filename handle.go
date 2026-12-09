@@ -11,7 +11,11 @@ type Handle[K comparable, V any] struct {
 }
 
 // Load resolves one key and blocks until its batch's Fetch returns, so Loads one goroutine makes
-// in a row never share a batch. Load a list with LoadAll. ctx bounds only this caller's wait.
+// in a row never share a batch. Load a list with LoadAll.
+//
+// When ctx ends first, Load returns ctx's error at once, and the batch's Fetch carries on for the
+// callers still waiting on it. Once every one of them has left, the Loader cancels the Fetch, or
+// skips it if it has not started, and the next Load of key fetches it again.
 func (h Handle[K, V]) Load(ctx context.Context, key K) (V, error) {
 	if h.req == nil {
 		var zero V
@@ -27,7 +31,8 @@ type slotRef[K comparable, V any] struct {
 }
 
 // LoadAll resolves every key before waiting on any of them, so the keys the request does not have
-// yet share batches. errs is nil when every key loaded.
+// yet share batches. errs is nil when every key loaded. When ctx ends, LoadAll leaves every batch
+// it still waits on, as Load does, and those keys get ctx's error.
 func (h Handle[K, V]) LoadAll(ctx context.Context, keys []K) (vals []V, errs []error) {
 	vals = make([]V, len(keys))
 	if h.req == nil {

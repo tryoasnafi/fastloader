@@ -49,3 +49,13 @@ func hookArmTimer(wait time.Duration, b any, fire func()) {
 	}
 	time.AfterFunc(wait, fire)
 }
+
+// executeHook, when set, runs at siteStart and siteFinish with the batch execute runs, so a test
+// can hold each batch's execute goroutine where its trace does.
+var executeHook atomic.Pointer[func(site hookSite, b any)]
+
+func hookExecute(site hookSite, b any) {
+	if hook := executeHook.Load(); hook != nil {
+		(*hook)(site, b)
+	}
+}
