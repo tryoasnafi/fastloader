@@ -105,6 +105,45 @@ func TestForcedInterleavings(t *testing.T) {
 		}
 	})
 
+	t.Run("a Load that loses the leaf CAS in a slot past the first word of its batch's dead-slot set marks that slot dead, and Fetch gets the key once", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var rec recorder
+			l := New(Config[string, string]{Fetch: rec.fetch, Capacity: 2 * slotsPerWord, Wait: time.Second})
+			h := l.Begin(context.Background())
+			filled := make([]string, slotsPerWord)
+			for i := range filled {
+				filled[i] = "p" + strconv.Itoa(i)
+			}
+			prefill := make(chan []error)
+			go func() {
+				_, errs := h.LoadAll(context.Background(), filled)
+				prefill <- errs
+			}()
+			synctest.Wait()
+			paused, resume := pauseOnce(t, siteLeafCAS)
+			loser := make(chan string)
+			go func() { loser <- mustLoad(t, h, "k") }()
+			<-paused
+			b := h.req.cur.Load()
+			winner := make(chan string)
+			go func() { winner <- mustLoad(t, h, "k") }()
+			synctest.Wait()
+			close(resume)
+			if lost, won := <-loser, <-winner; lost != "val:k" || won != "val:k" {
+				t.Fatalf("loser got %q, winner got %q", lost, won)
+			}
+			if errs := <-prefill; errs != nil {
+				t.Fatalf("prefill errs %v", errs)
+			}
+			if dead := b.dead.Load(); dead == nil || !dead.has(slotsPerWord) {
+				t.Fatalf("slot %d is not dead", slotsPerWord)
+			}
+			if calls := rec.snapshot(); len(calls) != 1 || len(calls[0].keys) != slotsPerWord+1 || rec.fetchCounts()["k"] != 1 {
+				t.Fatalf("fetch calls %+v, want one call with every prefilled key and k once", calls)
+			}
+		})
+	})
+
 	t.Run("a timer that seals a batch with an uncommitted claim leaves dispatch to the last committer", func(t *testing.T) {
 		var rec recorder
 		l := New(Config[string, string]{Fetch: rec.fetch, Wait: time.Millisecond})
