@@ -714,6 +714,30 @@ func TestAbandon(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("a LoadAll that panics hashing an unhashable key leaves no earlier key waiting, so no Fetch runs", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var fetched atomic.Int32
+			l := New(Config[any, string]{Fetch: func(_ context.Context, keys []any) ([]string, []error) {
+				fetched.Add(1)
+				return make([]string, len(keys)), nil
+			}})
+			h := l.Begin(ctx)
+			func() {
+				defer func() {
+					if recover() == nil {
+						t.Fatal("LoadAll of an unhashable key did not panic")
+					}
+				}()
+				h.LoadAll(ctx, []any{1, []int{2}})
+			}()
+			time.Sleep(time.Second)
+			synctest.Wait()
+			if n := fetched.Load(); n != 0 {
+				t.Fatalf("%d Fetch calls ran for the keys of a LoadAll that panicked", n)
+			}
+		})
+	})
 }
 
 func TestMaxFetches(t *testing.T) {

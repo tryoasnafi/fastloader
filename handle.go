@@ -28,6 +28,7 @@ func (h Handle[K, V]) Load(ctx context.Context, key K) (V, error) {
 type slotRef[K comparable, V any] struct {
 	b    *results[K, V]
 	slot int
+	hash uint64
 }
 
 // LoadAll resolves every key before it waits on any of them, and the keys the request does not
@@ -39,8 +40,13 @@ func (h Handle[K, V]) LoadAll(ctx context.Context, keys []K) (vals []V, errs []e
 		return vals, fill(len(keys), ErrZeroHandle)
 	}
 	refs := make([]slotRef[K, V], len(keys))
+	// A key that panics hashing must panic before any key counts as a waiter, or that key's
+	// batch could never have its Fetch cancelled.
 	for i, k := range keys {
-		refs[i].b, refs[i].slot = h.req.resolve(k, h.req.l.hash(k))
+		refs[i].hash = h.req.l.hash(k)
+	}
+	for i, k := range keys {
+		refs[i].b, refs[i].slot = h.req.resolve(k, refs[i].hash)
 	}
 	for i, r := range refs {
 		v, err := r.b.wait(ctx, r.slot)
