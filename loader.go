@@ -38,6 +38,10 @@
 //     [Config.MaxFetches] to cap those across every request.
 //   - A key the request does not have waits up to [Config.Wait] for its Fetch, and Loads one
 //     goroutine makes in a row never share a batch. Load a list with [Handle.LoadAll].
+//   - When every caller of a batch leaves, the Loader cancels its Fetch and keeps no result. A
+//     retry loop whose per-attempt timeout ends before Fetch returns never gets a value. Give
+//     each attempt more time than Fetch takes, or retry under one context.
+//   - A key that is or holds a floating-point NaN fails its batch with [ErrFetchContract].
 package fastloader
 
 import (
@@ -70,7 +74,9 @@ type PanicError struct {
 func (e *PanicError) Error() string { return fmt.Sprintf("fastloader: fetch panicked: %v", e.Value) }
 
 // ErrFetchContract wraps every key's error when Fetch returns slices whose lengths do not
-// match the keys, or modifies its keys. No key in that batch gets a value.
+// match the keys, modifies its keys, or calls runtime.Goexit. A key holding a NaN fails the same
+// way, because NaN hashes differently each time and looks like a modified key. No key in that
+// batch gets a value.
 var ErrFetchContract = errors.New("fastloader: fetch result does not match keys")
 
 const (
@@ -90,8 +96,9 @@ const _ = uint64(word.MaxCapacity - capacityLimit)
 // entity that needs its own Wait, Capacity or MaxFetches needs its own Loader.
 type Config[K comparable, V any] struct {
 	// Fetch resolves unique keys and returns results in key order.
-	// ctx derives from the Begin ctx, and the Loader cancels it once every caller waiting on the
-	// batch has left. Pass it to the query, and the query stops when nobody wants its rows.
+	// ctx derives from the Begin ctx. The Loader cancels it when Fetch returns, or earlier once
+	// every caller waiting on the batch has left. Pass it to the query, and the query stops when
+	// nobody wants its rows. Work that must outlive Fetch needs context.WithoutCancel(ctx).
 	// len(vals) must equal len(keys), unless every key has an error. A key with no value keeps
 	// its slot with a zero value and its own error.
 	// errs may be nil, one error for the whole batch, or one per key.

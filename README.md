@@ -6,7 +6,7 @@ fastloader batches and deduplicates the key lookups of one request in Go. It fix
 
 Three things set it apart from other Go dataloaders.
 
-- **Each caller's context is its own.** A Load whose context ends returns at once, and the batch carries on for the callers still waiting. The Fetch is cancelled only when all of them have left, and a later Load fetches those keys again. graph-gophers/dataloader and dataloadgen hand Fetch the context of the batch's first Load, so that one caller's cancellation can fail the whole batch, and a caller whose own context ends keeps waiting.
+- **Each caller's context is its own.** A Load whose context ends returns at once, and the batch carries on for the callers still waiting. One caller leaving never cancels the Fetch. The Loader cancels it once all of them have left, and a later Load fetches those keys again. graph-gophers/dataloader and dataloadgen hand Fetch the context of the batch's first Load, so that one caller's cancellation can fail the whole batch, and a caller whose own context ends keeps waiting.
 - **Its guarantees are checked.** Each guarantee below names the test, Lean proof or model-checked TLA+ property that fails when the code breaks it, and a trace replay runs the model's behaviours through the Go code.
 - **A cached Load is free.** It takes no lock and allocates nothing. Batches and the deduplicating trie use atomic operations only.
 
@@ -54,7 +54,7 @@ Each guarantee names the test, proof or model-checked property that fails if the
 | Loads within the Wait window share one Fetch call. A batch that reaches `Capacity` keys dispatches without waiting for its timer. | `TestBatching` |
 | Within a request, Fetch receives each key at most once, and once more after each `Invalidate` of that key or after every caller waiting on its batch left. No single Fetch call receives a key twice. | `TestTrie`, `TestForcedInterleavings`, and `FetchedOnce` and `OncePerCall` in [spec/tla/loader](spec/tla/loader) |
 | A Load that starts after `Invalidate` returns receives a value fetched after the Invalidate began, or the value of a later Prime. | `TestInvalidate`, and `FreshAfterInvalidate` in [spec/tla/loader](spec/tla/loader) |
-| A Fetch that returns the wrong number of results, or that sorts or overwrites its keys, fails the entire batch with `ErrFetchContract`. No key receives another key's value. | `TestFetchResults`, and a Lean proof over every combination of result lengths |
+| A Fetch that returns the wrong number of results, sorts or overwrites its keys, or calls `runtime.Goexit` fails the entire batch with `ErrFetchContract`. No key receives another key's value. | `TestFetchResults`, and a Lean proof over every combination of result lengths |
 | A Fetch that panics fails its batch with `*PanicError`. The error message holds only the panic value. A handler that returns `err.Error()` to a client exposes no stack trace. | `TestFetchResults` |
 | Requests never share cached values. One Loader serves all requests, and each `Begin` creates its own trie and batches. | `TestBegin` |
 | No more than `MaxFetches` Fetch calls run at once. A batch whose callers all leave while it waits for a place never calls Fetch. | `TestMaxFetches` |
@@ -115,7 +115,7 @@ authors, errs := loadersFrom(ctx).users.LoadAll(ctx, authorIDs)
 | `Loader.Begin(ctx)` | Starts a request and returns its Handle. Deduplication is per Handle. Call `Begin` once per request. |
 | `Handle.Load(ctx, key)` | Resolves one key. If `ctx` ends first, returns `ctx.Err()`; the batch's Fetch stops only once every caller waiting on it has left. |
 | `Handle.LoadAll(ctx, keys)` | Claims a slot for every key the request does not yet hold before it waits on any, so the keys join the open batch and, beyond Capacity, the batches that follow it. |
-| `Handle.Prime(key, val)` | Stores a value the request already holds, such as a row from a list query, and a later Load of the key runs no Fetch. A key the request already holds keeps its existing result. |
+| `Handle.Prime(key, val)` | Stores a value the request already holds, such as a row from a list query, and a later Load of the key runs no Fetch. A key the request already holds keeps its existing result. A Prime of a key whose Fetch is still running is dropped. If every caller of that Fetch then leaves, the next Load fetches the key again. |
 | `Handle.Invalidate(key)` | Causes the next Load of the key to fetch it again, after the request writes the key's row or to retry a key whose Load failed. Loads already waiting keep their result. |
 
 ## Fetch contract: New and NewMapped
@@ -172,7 +172,7 @@ if errors.Is(err, errTimeout) {
 
 | Field | Default | Description |
 |---|---|---|
-| `Fetch` | required | Resolves a batch of unique keys. Its context derives from the request's and ends once every caller waiting on the batch has left. `errs` may be nil, a single error for the whole batch, or one error per key. Fetch must not modify `keys` and must return newly allocated slices. A Fetch that modifies `keys` fails its batch with `ErrFetchContract`. |
+| `Fetch` | required | Resolves a batch of unique keys. Its context derives from the request's and ends when Fetch returns, or earlier once every caller waiting on the batch has left. Work that must outlive the call, such as a cache write in the background, needs `context.WithoutCancel(ctx)`. `errs` may be nil, a single error for the whole batch, or one error per key. Fetch must not modify `keys` and must return newly allocated slices. A Fetch that modifies `keys` fails its batch with `ErrFetchContract`. |
 | `Wait` | 1 ms | The time a batch remains open after its first Load. A negative value dispatches every Load immediately. |
 | `Capacity` | 64 | The maximum number of keys per batch, which is also the most one Fetch call receives, up to 65,536. Set it below the backend's per-call limit. A batch allocates slots only as keys claim them, so a large Capacity adds little cost to a batch that remains small. |
 | `MaxFetches` | 0, no cap | The maximum number of Fetch calls running at once, across all requests that share the Loader. A batch beyond the cap waits for a running Fetch to return, and a batch whose callers all leave while it waits never calls Fetch. |
@@ -223,7 +223,7 @@ A `NewMapped` fetch takes the same kind of wrapper, with its map results in the 
 | `ErrZeroHandle` | The Handle is the zero value, typically because the middleware that calls `Begin` did not run for the request. |
 | `ErrNotFound` | A `NewMapped` Fetch succeeded but did not return the key. A positional Fetch never produces this error. |
 | `*PanicError` | Fetch panicked. The message contains the panic value, and `Stack` contains the stack trace for logging. Every key in the batch receives this error. |
-| `ErrFetchContract` | Fetch returned slices whose lengths do not match the keys, for example a positional Fetch that omitted a missing row, or Fetch modified its keys. Every key in the batch receives this error, and none receives a value. |
+| `ErrFetchContract` | Fetch returned slices whose lengths do not match the keys, for example a positional Fetch that omitted a missing row, modified its keys, or called `runtime.Goexit`, as `t.FailNow` does in a test's fake Fetch. A key that holds a floating-point NaN fails the same way, because NaN hashes differently each time and the Loader cannot tell it from a modified key. Every key in the batch receives this error, and none receives a value. |
 
 ## Limitations
 
@@ -234,8 +234,10 @@ The package documentation lists the same limitations.
 3. **Memory retained until the request ends.** A Handle retains every key it has loaded, with its value, until the request ends, and `Invalidate` releases nothing. Each key's leaf, 24 bytes plus the key, resides in its batch, so the request also retains every batch it created, each with its cache-line padding and 8 inline slots whether it holds 1 key or 64. The trie allocates a 256-byte node the first time a key lands on a cell occupied by another key, and `BenchmarkTrie` reports these bytes as `trie-B/key`. A job that traverses an entire table should call `Begin` for each chunk of keys, so that each chunk can be reclaimed.
 4. **Concurrent Fetch calls are unbounded by default.** A LoadAll of 10,000 keys at Capacity 64 can run up to 157 Fetch calls concurrently, one per batch. Set `MaxFetches` to bound them, as [Concurrent Fetch calls](#concurrent-fetch-calls) describes.
 5. **Batching latency.** A key the request does not yet hold waits up to `Wait` before its Fetch starts, and consecutive Loads from one goroutine never share a batch. Load lists with `LoadAll`. A Loader that only deduplicates can set a negative Wait.
+6. **Deadlines shorter than Fetch.** When every caller of a batch leaves, the Loader cancels its Fetch and keeps no result. A retry loop whose per-attempt timeout ends before Fetch returns therefore fetches again on every attempt and never gets a value. Give each attempt more time than Fetch takes, or retry under one context.
+7. **NaN in keys.** A key that is or holds a floating-point NaN fails its whole batch with `ErrFetchContract`.
 
-The cache lasts one request. Cache values that must outlive a request inside Fetch.
+The cache lasts one request. Cache values that must outlive a request inside Fetch, and write them under `context.WithoutCancel(ctx)`, because Fetch's context ends when Fetch returns.
 
 ## Allocation budget
 
@@ -254,6 +256,7 @@ The cache lasts one request. Cache values that must outlive a request inside Fet
 | The first 8 keys of a batch | 0, as their slots are inline in the batch |
 | Each chunk of slots beyond the first 8, holding 8, 16, 32 and so on | 2 |
 | A Fetch call: the keys it receives, and its context with the function that cancels it | 3 |
+| The request's first Fetch call, when the request's context can be cancelled, as an HTTP request's can | 3 more, for the map in which the context package records that context's children |
 | A Fetch call that waits for a place under `MaxFetches` | 1 more, the channel its context's `Done` returns |
 | A new key that lands in an empty trie cell | 0 |
 | A new key that lands on a cell held by another key, with no node below it yet | 1, a 256-byte node |

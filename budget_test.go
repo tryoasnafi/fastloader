@@ -107,6 +107,32 @@ func TestAllocationBudget(t *testing.T) {
 		}
 	})
 
+	t.Run("a request ctx that can be cancelled costs 3 more on the request's first Fetch, for the map of children the context package keeps on it, and nothing on later ones", func(t *testing.T) {
+		vals := []string{"a", "b"}
+		l := New(Config[string, string]{Wait: time.Hour, Capacity: 1, Fetch: func(_ context.Context, keys []string) ([]string, []error) {
+			return vals[:len(keys)], nil
+		}})
+		const runs = 100
+		firsts, laters := make([]*batch[string, string], runs+1), make([]*batch[string, string], runs+1)
+		for i := range firsts {
+			requestCtx, cancel := context.WithCancel(ctx)
+			t.Cleanup(cancel)
+			req := l.Begin(requestCtx).req
+			firsts[i], _ = req.claim("a", 0)
+			laters[i], _ = req.claim("b", 0)
+		}
+		for _, tc := range []struct {
+			name    string
+			batches []*batch[string, string]
+			want    float64
+		}{{"first", firsts, 6}, {"later", laters, 3}} {
+			i := 0
+			if n := testing.AllocsPerRun(runs, func() { tc.batches[i].execute(); i++ }); n != tc.want {
+				t.Fatalf("the request's %s Fetch: %v allocations, want %v", tc.name, n, tc.want)
+			}
+		}
+	})
+
 	t.Run("a new key allocates nothing in an empty trie cell and one node on a cell another key holds", func(t *testing.T) {
 		l := hourLoader()
 		const runs = 100

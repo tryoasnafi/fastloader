@@ -15,7 +15,8 @@ type Handle[K comparable, V any] struct {
 //
 // When ctx ends first, Load returns ctx's error at once, and the batch's Fetch carries on for the
 // callers still waiting on it. Once every one of them has left, the Loader cancels the Fetch, or
-// skips it if it has not started, and the next Load of key fetches it again.
+// skips it if it has not started, and the next Load of key fetches it again. So a retry whose ctx
+// always ends before Fetch returns never gets a value.
 func (h Handle[K, V]) Load(ctx context.Context, key K) (V, error) {
 	if h.req == nil {
 		var zero V
@@ -68,7 +69,8 @@ func fill(n int, err error) []error {
 }
 
 // Prime stores val for key unless the request already has a result for key. After Invalidate it
-// has none until a Load fetches key again.
+// has none until a Load fetches key again. A Prime of a key whose Fetch is still running is
+// dropped. If every caller of that Fetch then leaves, the next Load fetches key again.
 func (h Handle[K, V]) Prime(key K, val V) {
 	if h.req == nil {
 		return
