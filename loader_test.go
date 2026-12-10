@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -248,6 +249,24 @@ func TestFetchResults(t *testing.T) {
 				if msg := err.Error(); msg != "fastloader: fetch panicked: kaboom" {
 					t.Fatalf("key %d message %q", i, msg)
 				}
+			}
+		})
+	})
+
+	t.Run("a Fetch that calls runtime.Goexit fails its batch with ErrFetchContract and frees its MaxFetches place", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var calls atomic.Int32
+			l := New(Config[string, string]{Wait: -1, MaxFetches: 1, Fetch: func(_ context.Context, keys []string) ([]string, []error) {
+				if calls.Add(1) == 1 {
+					runtime.Goexit()
+				}
+				return []string{"val:" + keys[0]}, nil
+			}})
+			if _, err := l.Begin(context.Background()).Load(context.Background(), "a"); !errors.Is(err, ErrFetchContract) {
+				t.Fatalf("the Load whose Fetch exited got %v", err)
+			}
+			if got := mustLoad(t, l.Begin(context.Background()), "b"); got != "val:b" {
+				t.Fatalf("the next request's Load got %q", got)
 			}
 		})
 	})

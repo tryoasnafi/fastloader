@@ -333,7 +333,20 @@ func (b *batch[K, V]) execute() {
 		return
 	}
 	before := keysChecksum(l.seed, keys)
+	returned := false
+	defer func() {
+		if returned {
+			return
+		}
+		// returned is false only when Fetch called runtime.Goexit and skipped the code below.
+		if holdsSlot {
+			<-l.fetchSlots
+		}
+		cancel(nil)
+		b.err = errFetchExited
+	}()
 	vals, errs, panicErr := callFetch(l.fetch, fetchCtx, keys)
+	returned = true
 	if holdsSlot {
 		<-l.fetchSlots
 	}
@@ -355,6 +368,10 @@ func (b *batch[K, V]) execute() {
 // errFetchModifiedKeys fails a batch whose Fetch modified its keys, because vals then follow the
 // modified order and slots would read another key's value.
 var errFetchModifiedKeys = fmt.Errorf("%w: fetch modified its keys", ErrFetchContract)
+
+// errFetchExited fails a batch whose Fetch never returned because it called runtime.Goexit, as
+// t.FailNow does in a test's fake Fetch.
+var errFetchExited = fmt.Errorf("%w: fetch called runtime.Goexit", ErrFetchContract)
 
 // fnvPrime64 is the 64-bit FNV hash prime. Multiplying by it before each key makes the sum
 // depend on key order.
